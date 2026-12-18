@@ -1,0 +1,19 @@
+# Render Blueprint for Alibi Line (free web service; websockets work on the free plan).
+# Lives at the root of the public repo Gtiaom99/alibi-line (synced from the author's private build repo).
+# Free services sleep after 15 min idle and wake in about a minute: opening the case page wakes it before the call.
+# Render sets RENDER_EXTERNAL_HOSTNAME itself; server.js uses it for the wss:// relay URL.
+services:
+  - type: web
+    name: alibi-line
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev --no-audit --no-fund
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: ALIBI_BACKEND
+        value: groq
+      - key: GROQ_API_KEY
+        sync: false

@@ -1,0 +1,97 @@
+// Alibi Line case generator tests. Prints PASS/FAIL lines; exit code 1 on any failure.
+'use strict';
+const A = require('./cases.js');
+let fails = 0;
+const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra ? ' — ' + extra : ''}`); if (!ok) fails++; };
+
+// 1. Two years of daily cases: each has exactly one broken (fact, story part) pair, and it is the planted one.
+const N = 730;
+const cases = [];
+let bad = [];
+for (let n = 1; n <= N; n++) { const c = A.generateCase(n); cases.push(c); if (!A.verify(c).ok) bad.push(n); }
+check(`${N} cases: exactly one contradiction each, the planted one`, bad.length === 0, bad.slice(0, 5).join(','));
+
+// 1b. Independent weather check (whole trip, not just the departure minute) + no trip touching the rain's start/end.
+let wx = [];
+for (const c of cases) {
+  const rain = c.dossier.find((f) => f.type === 'rain') || { from: -1, to: -1 };
+  c.timeline.forEach((s, i) => s.details.filter((d) => d.kind === 'weather').forEach((d) => {
+    const wet = s.travel.depart < rain.to && rain.from < s.travel.arrive;
+    const edge = [rain.from, rain.to].some((e) => e > s.travel.depart - 5 && e < s.travel.arrive + 5);
+    const isLie = c.solution.segment === i && c.dossier.find((f) => f.id === c.solution.factId).type === 'rain';
+    if ((rain.from >= 0 && (wet !== (d.said === 'raining')) !== isLie) || (rain.from >= 0 && edge)) wx.push(c.caseNo);
+  }));
+}
+check('weather remarks match the whole trip, none within 5 min of the rain edge', wx.length === 0, wx.slice(0, 5).join(','));
+
+// 2. Deterministic: the same case number gives the same case (everyone plays the same case that day).
+check('same number -> same case', JSON.stringify(A.generateCase(42)) === JSON.stringify(A.generateCase(42)));
+check('case #1 = 2027-01-01, #25 = 2027-01-25', A.caseNumberFor('2027-01-01') === 1 && A.caseNumberFor('2027-01-25') === 25);
+check('consecutive days differ', JSON.stringify(cases[0].dossier) !== JSON.stringify(cases[1].dossier));
+
+// 3. Dossier shape: 6 facts of 6 different kinds, readable text, all times on the clock.
+const shapeBad = cases.filter((c) => c.dossier.length !== 6 || new Set(c.dossier.map((f) => f.type)).size !== 6
+  || c.dossier.some((f) => /NaN|undefined|null|\b(2[4-9]|[3-9]\d):\d{2}/.test(f.text)));
+check('6 distinct fact kinds, no NaN/undefined/24:xx in text', shapeBad.length === 0, shapeBad.slice(0, 3).map((c) => c.caseNo).join(','));
+
+// 4. Every kind of lie occurs often enough (variety across days).
+const kinds = {};
+for (const c of cases) { const t = c.dossier.find((f) => f.id === c.solution.factId).type; kinds[t] = (kinds[t] || 0) + 1; }
+check('all 7 lie kinds occur, none under 8% of days', Object.keys(A.FACTS).every((k) => (kinds[k] || 0) >= N * 0.08), JSON.stringify(kinds));
+const pos = {};
+for (const c of cases) pos[c.solution.factId] = (pos[c.solution.factId] || 0) + 1;
+check('the lie is not always in the same dossier position', Object.keys(pos).length === 6 && Math.max(...Object.values(pos)) < N * 0.3, JSON.stringify(pos));
+
+// 5. Near misses: honest facts often touch the suspect's own places, tram lines or district (so you have to ask).
+let near = 0, total = 0;
+for (const c of cases) for (const f of c.dossier) {
+  if (f.id === c.solution.factId) continue; total++;
+  const tl = c.timeline;
+  if ((f.place && tl.some((s) => s.place === f.place)) || (f.line && tl.some((s) => s.travel.line === f.line))
+    || (f.district && tl.some((s) => s.district === f.district)) || f.type === 'rain') near++;
+}
+check('most honest facts are near misses (>= 60%)', near / total >= 0.6, `${(100 * near / total).toFixed(0)}%`);
+
+// 6. Timeline sanity: parts in order, no overlaps, evening hours.
+const tlBad = cases.filter((c) => c.timeline.some((s, i) => s.start >= s.end || s.travel.arrive !== s.start || (i && s.travel.depart < c.timeline[i - 1].end) || s.start < 1080 || s.end > 1500));
+check('timelines ordered, travel arrives at start, 18:00-01:00', tlBad.length === 0, tlBad.slice(0, 3).map((c) => c.caseNo).join(','));
+
+// 7. The player never sees the answer.
+const pub = JSON.stringify(A.publicDossier(cases[9]));
+check('public dossier hides solution and story', !/solution|timeline|segment|manner/.test(pub));
+check('guess check', A.checkGuess(cases[9], cases[9].solution.factId) && !A.checkGuess(cases[9], cases[9].solution.factId % 6 + 1));
+
+// 8. Suspect brief carries the whole story incl. the planted lie, and the rules.
+const c = cases[24];
+const brief = A.suspectBrief(c);
+check('brief lists every part of the evening', c.timeline.every((s) => brief.includes(s.place)) && /never invent/.test(brief));
+
+// 9. Clock-time parsing used by the guard.
+const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+check('timesIn 19:35 / 7.35 pm', eq(A.timesIn('around 19:35'), [1175]) && eq(A.timesIn('at 7.35 pm'), [1175]));
+check('timesIn half past seven / quarter to nine / ten o\'clock / 8pm', eq(A.timesIn('half past seven'), [1170]) && eq(A.timesIn('quarter to nine'), [1245]) && eq(A.timesIn("ten o'clock"), [1320]) && eq(A.timesIn('8pm'), [1200]));
+
+// 10. Guard: replies that stick to the story pass; replies that add new places/people/films/trams/times are flagged.
+const cin = c.timeline.find((s) => s.details.some((d) => d.kind === 'film'));
+const film = cin.details.find((d) => d.kind === 'film');
+const okReply = `I was at ${cin.place}, watching ${film.title}. It started at ${A.fmt(film.startsAt)}.`;
+const g1 = A.guardReply(c, okReply);
+check('guard passes an on-script reply', g1.ok, g1.problems.join('; '));
+const otherFilm = ['The Glass Orchard', 'Midnight Ferry', 'A Quiet Engine', 'Nine Lanterns', 'The Salt Road'].find((f) => f !== film.title && !A.suspectBrief(c).includes(f));
+check('guard flags an invented film', !A.guardReply(c, `Honestly I watched ${otherFilm}.`).ok);
+const unusedLine = [2, 4, 7, 9].find((l) => !c.timeline.some((s) => s.travel.line === l));
+check('guard flags an invented tram line', !A.guardReply(c, `I took tram ${unusedLine} home.`).ok);
+const known = new Set(); c.timeline.forEach((s) => [s.start, s.end, s.travel.depart, s.travel.arrive, ...s.details.map((d) => d.at || d.startsAt || 0)].forEach((t) => known.add(t)));
+let odd = 1080; while ([...known, c.crimeAt].some((k) => Math.abs(k - odd) <= 10)) odd += 5;
+check('guard flags an invented time', !A.guardReply(c, `I left at ${A.fmt(odd)}.`).ok, A.fmt(odd));
+const stranger = ['Marta Ruiz', 'Dev Okafor', 'Lena Hart', 'Tomás Vidal', 'Ines Park', 'Hugo Brandt', 'Sana Mirza', 'Oskar Lind'].find((p) => !brief.includes(p) && !brief.includes(p.split(' ')[0]));
+check('guard flags an invented person', !A.guardReply(c, `${stranger} was there too.`).ok, stranger);
+check('guard passes "I don\'t remember"', A.guardReply(c, "I don't remember, detective. Why does it matter?").ok);
+
+// 11. Speed: building a case must be instant for a phone call.
+const t0 = Date.now(); for (let n = 1000; n < 1200; n++) A.generateCase(n);
+const ms = (Date.now() - t0) / 200;
+check('case build < 5 ms', ms < 5, ms.toFixed(2) + ' ms');
+
+console.log(fails ? `\n${fails} FAILED` : '\nALL PASS');
+process.exit(fails ? 1 : 0);

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alibi Line</title>
+<meta name="description" content="A daily phone interrogation. Call the suspect, find the one lie in their story, name the fact that proves it.">
+<style>
+  :root { --bg: #f4efe6; --paper: #fffdf8; --ink: #1d1b18; --muted: #6b645a; --line: #d9d0c1; --accent: #a3341f; --ok: #2f6b3a; --bad: #a3341f; --pick: #f1e3c8; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #14130f; --paper: #1e1c17; --ink: #efe9dd; --muted: #a59c8d; --line: #3a362e; --accent: #e0775f; --ok: #7cc48a; --bad: #e0775f; --pick: #3a2f1e; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.5 Georgia, 'Times New Roman', serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 20px 16px 48px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; border-bottom: 2px solid var(--ink); padding-bottom: 8px; }
+  h1 { font-size: 28px; margin: 0; letter-spacing: .02em; }
+  .no { font: 600 14px/1 system-ui, sans-serif; color: var(--muted); }
+  .card { background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 16px; margin-top: 16px; }
+  .premise { font-size: 18px; margin: 0; }
+  .call { display: block; text-align: center; margin-top: 12px; padding: 14px; border-radius: 6px; background: var(--ink); color: var(--bg);
+    font: 700 20px/1.2 system-ui, sans-serif; text-decoration: none; }
+  .call small { display: block; font-weight: 400; font-size: 13px; opacity: .8; margin-top: 4px; }
+  .hint { color: var(--muted); font: 14px/1.45 system-ui, sans-serif; margin: 8px 0 0; }
+  h2 { font: 700 15px/1 system-ui, sans-serif; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
+  ol { list-style: none; padding: 0; margin: 0; }
+  li label { display: flex; align-items: flex-start; gap: 10px; padding: 10px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; }
+  li label:hover { border-color: var(--line); }
+  li input { margin-top: 5px; accent-color: var(--accent); flex: none; }
+  li .n { font: 700 14px/1.6 system-ui, sans-serif; color: var(--muted); flex: none; width: 1.2em; }
+  li.picked label { background: var(--pick); }
+  li.wrong label { text-decoration: line-through; color: var(--muted); }
+  li.right label { outline: 2px solid var(--ok); }
+  button { font: 700 17px/1 system-ui, sans-serif; padding: 14px 18px; border-radius: 6px; border: 0; background: var(--accent); color: #fff; cursor: pointer; width: 100%; margin-top: 12px; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  .tries { font: 14px/1 system-ui, sans-serif; color: var(--muted); margin-top: 10px; text-align: center; }
+  #result { display: none; }
+  #result.show { display: block; }
+  .verdict { font-size: 22px; font-weight: 700; margin: 0 0 8px; }
+  .verdict.ok { color: var(--ok); } .verdict.bad { color: var(--bad); }
+  blockquote { margin: 10px 0; padding: 8px 12px; border-left: 3px solid var(--accent); font-style: italic; }
+  pre { white-space: pre-wrap; font: 15px/1.4 ui-monospace, monospace; background: var(--bg); padding: 10px; border-radius: 6px; margin: 10px 0 0; }
+  footer { margin-top: 28px; color: var(--muted); font: 13px/1.5 system-ui, sans-serif; }
+  .err { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Alibi Line</h1><span class="no" id="no">Case #…</span></header>
+
+  <section class="card">
+    <p class="premise" id="premise">Loading today's case…</p>
+    <a class="call" id="call" href="#" hidden>Call the suspect<small id="callno"></small></a>
+    <p class="hint">Their story of last night has exactly one lie in it. Ask about each part of their evening — where, when, how they got there, who they were with, what they paid. One fact below proves the lie.</p>
+  </section>
+
+  <section class="card">
+    <h2>The dossier</h2>
+    <ol id="facts"></ol>
+    <button id="go" disabled>This fact proves the lie</button>
+    <div class="tries" id="tries"></div>
+  </section>
+
+  <section class="card" id="result">
+    <p class="verdict" id="verdict"></p>
+    <p id="explain"></p>
+    <blockquote id="claim"></blockquote>
+    <pre id="share"></pre>
+    <button class="ghost" id="copy">Copy result</button>
+  </section>
+
+  <footer>A new case every day at midnight UTC, the same for everyone. Built with AI (Claude) for the Twilio Voice AI hackathon.
+    The suspect is an AI voice; this game keeps no recordings or transcripts of your call.</footer>
+</main>
+<script>
+(() => {
+  const MAX = 3;
+  const $ = (id) => document.getElementById(id);
+  const store = {
+    get(k) { try { return JSON.parse(localStorage.getItem('alibi:' + k)); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem('alibi:' + k, JSON.stringify(v)); } catch (e) { /* private mode: play without saving */ } },
+  };
+  let c = null, picked = null, st = null;
+
+  function render() {
+    $('facts').innerHTML = '';
+    c.facts.forEach((f) => {
+      const li = document.createElement('li');
+      if (st.wrong.includes(f.id)) li.className = 'wrong';
+      if (st.done && st.answer === f.id) li.className = 'right';
+      if (!st.done && picked === f.id) li.className = 'picked';
+      const lab = document.createElement('label');
+      const inp = Object.assign(document.createElement('input'), { type: 'radio', name: 'fact', value: f.id, disabled: st.done || st.wrong.includes(f.id), checked: picked === f.id });
+      inp.onchange = () => { picked = f.id; render(); };
+      const n = Object.assign(document.createElement('span'), { className: 'n', textContent: f.id });
+      const t = Object.assign(document.createElement('span'), { textContent: f.text });
+      lab.append(inp, n, t); li.append(lab); $('facts').append(li);
+    });
+    $('go').disabled = st.done || picked == null;
+    $('go').hidden = st.done;
+    $('tries').textContent = st.done ? '' : `${MAX - st.wrong.length} of ${MAX} accusations left`;
+    if (st.done) showResult();
+  }
+
+  function shareText() {
+    const marks = st.wrong.map(() => '\u2B1B').join('') + (st.solved ? '\u{1F7E9}' : '');
+    return `Alibi Line #${c.caseNo}\n${st.solved ? `Caught the lie on accusation ${st.wrong.length + 1} of ${MAX}` : 'The suspect got away'} ${marks}\n${location.origin}`;
+  }
+  function showResult() {
+    $('result').className = 'card show';
+    $('verdict').textContent = st.solved ? 'Got them.' : 'They got away.';
+    $('verdict').className = 'verdict ' + (st.solved ? 'ok' : 'bad');
+    $('explain').textContent = `Fact ${st.answer}: ${st.fact} It breaks this part of their story:`;
+    $('claim').textContent = '\u201C' + st.claim + '\u201D';
+    $('share').textContent = shareText();
+  }
+
+  async function guess(reveal) {
+    const r = await fetch('/guess', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ caseNo: c.caseNo, factId: picked, reveal }) });
+    return r.json();
+  }
+  $('go').onclick = async () => {
+    if (picked == null || st.done) return;
+    $('go').disabled = true;
+    try {
+      let g = await guess(false);
+      if (!g.correct) {
+        st.wrong.push(picked); picked = null;
+        if (st.wrong.length >= MAX) g = await guess(true);
+      }
+      if (g.correct || st.wrong.length >= MAX) {
+        Object.assign(st, { done: true, solved: !!g.correct, answer: g.factId, fact: g.fact, claim: g.claim });
+        const streak = store.get('streak') || { last: 0, n: 0 };
+        if (st.solved) store.set('streak', { last: c.caseNo, n: streak.last === c.caseNo - 1 ? streak.n + 1 : (streak.last === c.caseNo ? streak.n : 1) });
+      }
+      store.set('case' + c.caseNo, st);
+    } catch (e) { $('tries').innerHTML = '<span class="err">Could not reach the case file. Try again.</span>'; }
+    render();
+  };
+  $('copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(shareText()); $('copy').textContent = 'Copied'; } catch (e) { $('copy').textContent = 'Select the text above to copy'; }
+  };
+
+  fetch('/case' + location.search).then((r) => r.json()).then((d) => {
+    c = d;
+    st = store.get('case' + c.caseNo) || { wrong: [], done: false };
+    $('no').textContent = `Case #${c.caseNo}` + (c.caseNo !== c.today ? ' (past case)' : '');
+    $('premise').textContent = c.premise.replace(/^Case #\d+\.\s*/, '');
+    if (c.phone) { $('call').hidden = false; $('call').href = 'tel:' + c.phone.replace(/[^+\d]/g, ''); $('callno').textContent = c.phone; }
+    render();
+  }).catch(() => { $('premise').innerHTML = '<span class="err">Could not load today\'s case. Reload the page.</span>'; });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "alibi-line",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Alibi Line: a daily phone interrogation game (Twilio ConversationRelay). Built by Claude (AI).",
+  "license": "MIT",
+  "main": "server.js",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js && node server_test.js && node harness.js --backend mock --cases 30 --out /tmp/alibi-mock.json"
+  },
+  "dependencies": {
+    "ws": "8.18.0"
+  }
+}

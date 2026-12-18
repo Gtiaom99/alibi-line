@@ -1,0 +1,96 @@
+// Alibi Line — the suspect's turn logic, shared by the text harness (harness.js) and the phone server (server.js).
+// One turn = ask the model, check the reply with guardReply(), re-ask once if it invented something, else fall back to a
+// safe line. Backends: 'mock' (offline, deterministic) and OpenAI-compatible chat APIs ('groq', 'github').
+'use strict';
+const A = require('./cases.js');
+
+const BACKENDS = {
+  github: { endpoint: 'https://models.github.ai/inference/chat/completions', model: 'openai/gpt-4.1-mini', key: 'GITHUB_TOKEN', gap: 4500 },
+  groq: { endpoint: 'https://api.groq.com/openai/v1/chat/completions', model: 'llama-3.3-70b-versatile', key: 'GROQ_API_KEY', gap: 2500 },
+};
+const FALLBACK = "I'm sorry, detective, I don't remember that part.";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const fmt = A.fmt;
+
+function systemPrompt(c) {
+  return A.suspectBrief(c) + '\nYou are speaking on the phone: plain spoken sentences, no lists, no stage directions.';
+}
+
+// mock: answers from the timeline, deterministic; every 9th reply invents a tram line so the guard + retry path is exercised.
+function mockSuspect(c, opts = {}) {
+  let n = 0;
+  const inventEvery = opts.inventEvery == null ? 9 : opts.inventEvery;
+  return async (messages) => {
+    n++;
+    if (opts.delayMs) await sleep(opts.delayMs);
+    let q = messages[messages.length - 1].content;
+    const retry = /answer the detective's last question again/i.test(q);
+    if (retry) q = messages[messages.length - 3].content; // re-answer the detective's question, this time on script
+    const lineOk = c.timeline.find((s) => s.travel.line);
+    if (!retry && inventEvery && n % inventEvery === 0) return `I took tram ${[2, 4, 7, 9].find((l) => !c.timeline.some((s) => s.travel.line === l))} at some point.`;
+    const s = c.timeline.find((x) => q.includes(x.place)) || null;
+    const after = c.timeline.findIndex((x, i) => q.includes(`After ${i === 0 ? 'home' : c.timeline[i - 1].place},`));
+    const seg = after >= 0 ? c.timeline[after] : s;
+    if (/from when you left home/.test(q)) return `I went to ${c.timeline.map((x) => x.place).join(', then ')}. Nothing special.`;
+    if (/which film/i.test(q)) { const d = c.timeline.flatMap((x) => x.details).find((x) => x.kind === 'film'); return `${d.title}. It started at ${fmt(d.startsAt)}.`; }
+    if (seg && /how did you get there/.test(q)) return seg.travel.mode === 'tram' ? `${seg.place}. I took tram ${seg.travel.line} at ${fmt(seg.travel.depart)}.` : `${seg.place}. I ${seg.travel.mode === 'walk' ? 'walked' : 'cycled'}, leaving at ${fmt(seg.travel.depart)}.`;
+    if (seg && /what did you buy/i.test(q)) { const b = seg.details.find((d) => d.kind === 'bought'); return `${b.item.replace(/^./, (x) => x.toUpperCase())}. I paid by card at ${fmt(b.at)}.`; }
+    if (seg && /who were you with/i.test(q)) { const m = seg.details.find((d) => d.kind === 'met'); const k = seg.details.find((d) => d.kind === 'card'); return `${m.person}. I paid by card at ${fmt(k.at)}.`; }
+    if (seg && /weather/i.test(q)) { const w = seg.details.find((d) => d.kind === 'weather'); return w.said === 'raining' ? 'It was pouring with rain on the way.' : 'It was dry on the way, not a drop.'; }
+    if (/take/.test(q) && lineOk) return 'Of course not. I told you where I was.';
+    return "I don't remember, detective. Why does it matter?";
+  };
+}
+
+// OpenAI-compatible chat completion. Retries on 429 (free tiers are rate-limited).
+function apiSuspect(backend, opts = {}) {
+  const B = BACKENDS[backend];
+  if (!B) throw new Error('unknown backend ' + backend);
+  const token = opts.token || process.env[B.key];
+  if (!token) throw new Error(`${B.key} missing (secret / environment variable)`);
+  const model = opts.model || process.env.ALIBI_MODEL || B.model;
+  const endpoint = opts.endpoint || process.env.ALIBI_ENDPOINT || B.endpoint;
+  const maxWait = opts.maxRetryWaitS || 90;
+  return async (messages) => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const r = await fetch(endpoint, {
+        method: 'POST', redirect: 'manual',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+        body: JSON.stringify({ model, messages, temperature: 0.7, max_tokens: 120 }),
+      });
+      if (r.status >= 300 && r.status < 400) throw new Error(`models API redirect ${r.status} -> ${r.headers.get('location')}`);
+      if (r.status === 429) { const wait = +(r.headers.get('retry-after') || 20); await sleep(Math.min(wait, maxWait) * 1000); continue; }
+      if (!r.ok) throw new Error(`models API ${r.status}: ${(await r.text()).slice(0, 200)}`);
+      const raw = await r.text();
+      let j;
+      try { j = JSON.parse(raw); } catch (e) { throw new Error(`models API ${r.status} ${r.headers.get('content-type')} not JSON: ${raw.slice(0, 200)}`); }
+      return (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '').trim();
+    }
+    throw new Error('models API: rate limited 4 times');
+  };
+}
+
+function makeSuspect(backend, c, opts) { return backend === 'mock' ? mockSuspect(c, opts) : apiSuspect(backend, opts); }
+
+// One answer. `messages` already ends with the detective's question; the caller appends the returned reply.
+async function answerTurn(c, messages, ask, opts = {}) {
+  const gap = opts.gapMs || 0;
+  let t0 = Date.now();
+  let reply = await ask(messages);
+  let ms = Date.now() - t0;
+  if (gap) await sleep(gap);
+  const g1 = A.guardReply(c, reply);
+  let retried = false, g2 = g1;
+  const first = reply;
+  if (!g1.ok) { // re-ask once instead of letting a second, accidental lie through
+    retried = true;
+    const fix = [...messages, { role: 'assistant', content: reply }, { role: 'user', content: `(Director, not the detective: your reply mentioned ${g1.problems.join('; ')}, which is not in your account. Answer the detective's last question again using only your account.)` }];
+    t0 = Date.now(); reply = await ask(fix); ms += Date.now() - t0;
+    if (gap) await sleep(gap);
+    g2 = A.guardReply(c, reply);
+    if (!g2.ok) reply = FALLBACK; // never let it through
+  }
+  return { reply, first: retried ? first : undefined, ms, guardFirst: g1.problems, guardAfterRetry: retried ? g2.problems : undefined, fallback: retried && !g2.ok };
+}
+
+module.exports = { BACKENDS, FALLBACK, systemPrompt, mockSuspect, apiSuspect, makeSuspect, answerTurn };
