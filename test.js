@@ -97,6 +97,19 @@ check('guard flags an invented time written with U+202F', !A.guardReply(c, `I le
   check('speakable: other number words untouched', A.speakable('I was one of two people.') === 'I was one of two people.');
 }
 check('speakable: plain spaces, hyphens, no markdown', A.speakable('I took tram\u202f9, 19:40\u201120:45, saw *The Glass Orchard*.') === 'I took tram 9, 19:40-20:45, saw The Glass Orchard.');
+{ // 2026-12-19 harness transcripts: check-in tails, glued em dashes, times said with the wrong detail
+  check('speakable: drops a check-in tail', A.speakable('I paid by card at 19:20-does that answer your question?') === 'I paid by card at 19:20.'
+    && A.speakable('It was dry - does that help clarify?') === 'It was dry.' && A.speakable('I cycled there, does that sound right?') === 'I cycled there.');
+  check('speakable: keeps a real question and a lone question', A.speakable('Why does it matter?') === 'Why does it matter?' && A.speakable('Does that help?') === 'Does that help?');
+  check('speakable: em dash is a pause, en dash between times is "to"', A.speakable('the Lantern Cinema\u2014no rain at all') === 'the Lantern Cinema, no rain at all' && A.speakable('19:40\u201320:45') === '19:40 to 20:45');
+  const c2 = A.generateCase(2); // film 21:00 (arrived 20:50), tram 9 at 19:25 and 22:40, card 19:20 and 23:05
+  check('guard: right film start passes', A.guardReply(c2, 'I saw The Glass Orchard, which began at 21:00.').ok);
+  check('guard: film start = arrival time is caught', !A.guardReply(c2, 'I saw The Glass Orchard; it started at 20:50.').ok);
+  check('guard: tram at the time of another trip is caught', !A.guardReply(c2, 'I took tram 9 at 20:30.').ok && A.guardReply(c2, 'I took tram 9 at 22:40 and paid by card at 23:05.').ok);
+  check('guard: card payment at a non-payment time is caught', !A.guardReply(c2, 'I paid for my drink by card at 20:30.').ok);
+  check('guard: a start time of something else is not a film start', A.guardReply(c2, 'From 20:50 to 22:40 I was at the Lantern Cinema. The library visit started at 19:40.').ok);
+  check('brief: flat denial + no check-in tails', /deny it flatly/.test(A.suspectBrief(c2)) && /does that answer your question/.test(A.suspectBrief(c2)));
+}
 check('guard passes "I don\'t remember"', A.guardReply(c, "I don't remember, detective. Why does it matter?").ok);
 
 // 11. Speed: building a case must be instant for a phone call.

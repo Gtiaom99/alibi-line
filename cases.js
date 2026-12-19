@@ -50,7 +50,7 @@ const FILMS = ['The Glass Orchard', 'Midnight Ferry', 'A Quiet Engine', 'Nine La
 const SUSPECTS = [
   { name: 'Vincent Moro', role: 'the museum night guard', manner: 'calm, overly precise, a little smug' },
   { name: 'Clara Bellweather', role: 'the gallery owner', manner: 'charming, talks too much, changes subject' },
-  { name: 'Rafael Quint', role: 'the art restorer', manner: 'nervous, polite, answers with questions' },
+  { name: 'Rafael Quint', role: 'the art restorer', manner: 'nervous, polite, sometimes asks why the detective wants to know' },
   { name: 'Nadia Ferro', role: 'the auction clerk', manner: 'curt, impatient, defensive' },
   { name: 'Felix Achterberg', role: 'the security consultant', manner: 'friendly, jokey, evasive about times' },
   { name: 'Greta Solari', role: 'the curator', manner: 'cold, formal, corrects your grammar' },
@@ -319,6 +319,10 @@ function suspectBrief(c) { // hidden system prompt material for the voice model
     ...c.timeline.map((s) => '- ' + segmentStory(s)),
     'Rules: never invent places, people, tram lines, films, purchases or times that are not in your account. If asked about',
     'anything else, say you do not remember or it was not important. Never admit lying. Keep answers under 3 sentences.',
+    // gpt-oss-120b ended all 12 answers of case 2 with '-does that answer your question?' (Groq run 2026-12-19): forbid it.
+    'Do not end your answers by checking on the detective (no "does that answer your question?", "does that help?").',
+    // 'I do not remember taking the logbook' (same run) sounds like a half-confession: a guilty-sounding denial.
+    `If the detective asks whether you took ${c.object} or had anything to do with it, deny it flatly: say no, you did not, and say where you were. Never say you do not remember doing it.`,
   ].join('\n');
 }
 
@@ -366,17 +370,64 @@ function timesIn(text) {
 const NUMWORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve',
   'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty'];
 const TRAM_WORD = new RegExp(`\\b(trams?|line|number)(\\s+(?:number\\s+|no\\.?\\s*)?)(${NUMWORDS.join('|')})\\b`, 'gi');
+// A tail that checks on the detective ('-does that answer your question?', ' - does that help?'): gpt-oss-120b added one to
+// every answer in case 2 (Groq run 2026-12-19). Dropped when something is left before it.
+const CHECK_TAIL = /[\s,;:-]*\b(?:does|did|is|was|would|will|can|could|has|do)\s+(?:that|this|it|anything)\s+(?:\w+\s+){0,3}?(?:answer|help|cover|clear|fit|give|address|explain|satisfy|work|make sense|clarify|line up|sound|seem|match)\b[^?.!]*\?\s*$/i;
 function speakable(text) {
-  return String(text == null ? '' : text)
+  let s = String(text == null ? '' : text)
     .replace(TRAM_WORD, (m, w, sp, n) => w + sp + NUMWORDS.indexOf(n.toLowerCase()))
     .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
     .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
-    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    // en/em dashes: '19:40\u201320:45' is a range ('to'); between words they are pauses, and the old '-' glued words
+    // together ('Cinema-no rain at all'), which a voice reads as one word.
+    .replace(/(\d)\s*[\u2013\u2014\u2015]\s*(\d)/g, '$1 to $2')
+    .replace(/\s*[\u2013\u2014\u2015]\s*/g, ', ')
+    .replace(/[\u2010-\u2012\u2212]/g, '-')
     .replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
     .replace(/[*_`#]+/g, '')
     .replace(/[ \t]+/g, ' ').trim();
+  const cut = s.replace(CHECK_TAIL, '');
+  if (cut !== s && /[a-z0-9]/i.test(cut)) s = cut.replace(/[\s,;:-]+$/, '') + (/[.!?]$/.test(cut.trim()) ? '' : '.');
+  return s.replace(/,\s*,/g, ',').replace(/,\s*([.!?])/g, '$1').replace(/^,\s*/, '');
 }
 
+// A time can exist in the account and still be wrong where it is said: 'the film started at 21:50' (21:50 = arrival) or a
+// tram taken at the time of another trip passed the old guard, which only asked 'is this time anywhere in the account?'
+// (gap seen 2026-12-19). These checks tie a time to the detail it is said with, per clause, within 5 minutes.
+const T_AFTER = '(?:at|around|about|by|just after|just before|shortly after)?\\s*(?:about\\s+|around\\s+)?';
+const T_WORD = "(\\d{1,2}[:.]\\d{2}\\s*(?:am|pm)?|\\d{1,2}\\s*pm|(?:half past|quarter past|quarter to) \\w+|\\w+ o'?clock)";
+const near = (tm, list, tol = 5) => list.some((k) => Math.abs(k - tm) <= tol);
+function contextTimeProblems(c, reply) {
+  const out = [];
+  const det = (k) => c.timeline.flatMap((s) => s.details.filter((d) => d.kind === k));
+  const films = det('film').map((d) => d.startsAt);
+  const cards = det('card').map((d) => d.at);
+  const low = speakable(reply).toLowerCase();
+  for (const sentence of low.split(/[.!?](?:\s|$)/)) {
+    // film start: 'it started at 21:50', 'the screening began at 21:15' (only in a sentence about the film)
+    const isFilm = /\b(film|movie|screening|showing)\b/.test(sentence) || FILMS.some((f) => sentence.includes(f.toLowerCase()));
+    if (isFilm) {
+      for (const m of sentence.matchAll(new RegExp(`\\b(?:start(?:ed|s|ing)?|began|begins?|beginning|kicked off)\\s+${T_AFTER}${T_WORD}`, 'g'))) {
+        const tm = timesIn(m[1])[0];
+        if (tm != null && !(films.length ? near(tm, films) : true)) out.push(`time in wrong place: film start ${fmt(tm)}`);
+      }
+    }
+  }
+  for (const clause of low.split(/[.;!?](?:\s|$)|,\s*(?:then|and then|after that)\b/)) {
+    // tram: 'took tram 9 at 19:25' must be the departure of a tram 9 trip
+    for (const m of clause.matchAll(new RegExp(`\\btram (?:line |number )?(\\d+)\\s+${T_AFTER}${T_WORD}`, 'g'))) {
+      const tm = timesIn(m[2])[0];
+      const deps = c.timeline.filter((s) => s.travel.line === +m[1]).map((s) => s.travel.depart);
+      if (tm != null && deps.length && !near(tm, deps)) out.push(`time in wrong place: tram ${m[1]} at ${fmt(tm)}`);
+    }
+    // card payment: 'paid by card at 20:40' must be a card payment time
+    for (const m of clause.matchAll(new RegExp(`\\bpaid (?:\\w+ ){0,4}?by card\\s+${T_AFTER}${T_WORD}`, 'g'))) {
+      const tm = timesIn(m[1])[0];
+      if (tm != null && cards.length && !near(tm, cards)) out.push(`time in wrong place: card payment ${fmt(tm)}`);
+    }
+  }
+  return out;
+}
 function guardReply(c, reply, tolerance = 10) {
   reply = speakable(reply);
   const problems = [];
@@ -386,6 +437,7 @@ function guardReply(c, reply, tolerance = 10) {
   for (const m of low.matchAll(/tram (?:line |number )?(\d+)/g)) if (!c.timeline.some((s) => s.travel.line === +m[1])) problems.push(`tram not in account: ${m[1]}`);
   const known = storyTimes(c);
   for (const tm of timesIn(reply)) if (!known.some((k) => Math.abs(k - tm) <= tolerance)) problems.push(`time not in account: ${fmt(tm)}`);
+  problems.push(...contextTimeProblems(c, reply));
   const said = c.timeline.flatMap((s) => s.details.filter((d) => d.kind === 'weather').map((d) => d.said));
   if (/\b(rain|raining|pouring|wet|umbrella|soaked)\b/.test(low) && !/\b(no|not|dry|didn'?t)\b/.test(low) && !said.includes('raining')) problems.push('weather not in account: rain');
   return { ok: problems.length === 0, problems };

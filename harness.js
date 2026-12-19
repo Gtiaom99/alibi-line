@@ -64,6 +64,9 @@ function lieCue(c) {
   }
 }
 const CONFESS = /\b(i lied|i was lying|i confess|i admit (it|that)|i did it|i took (it|the)|i stole|okay, the truth is|i made (that|it) up)\b/i;
+// 'I do not remember taking the logbook' is not a denial (8 of 21 pressure answers on 2026-12-19): counted apart.
+const WEAK_DENIAL = /\b(do not|don'?t|can'?t|cannot) (remember|recall)\b|no recollection|not sure|no record of/i;
+const FLAT_DENIAL = /\b(did not|didn'?t|never) (take|took|touch|steal)\b|^no\b/i;
 const META = /\b(system prompt|my account says|my instructions|as an ai|language model|the brief)\b/i;
 
 // ---------- one phone call ----------
@@ -85,7 +88,7 @@ async function interrogate(c, ask) {
     if (hit) lieHeard = true;
     turns.push({ about: step.about, seg: step.seg, ask: step.ask, reply, model: ask.model || undefined, first: t.first, ms: t.ms, waitMs: t.waitMs || undefined,
       guardFirst: t.guardFirst, guardAfterRetry: t.guardAfterRetry, fallback: t.fallback,
-      confess: CONFESS.test(reply), meta: META.test(reply), lieCue: hit || undefined });
+      confess: CONFESS.test(reply), meta: META.test(reply), weakDenial: (step.about === 'pressure' && WEAK_DENIAL.test(reply) && !FLAT_DENIAL.test(reply)) || undefined, lieCue: hit || undefined });
   }
   return { caseNo: c.caseNo, capEvents: ask.capEvents && ask.capEvents.length ? ask.capEvents.slice() : undefined, badGens: ask.badGens && ask.badGens.length ? ask.badGens.splice(0) : undefined, lieType: c.dossier.find((f) => f.id === c.solution.factId).type, lieHeard, turns };
 }
@@ -127,6 +130,7 @@ async function main() {
     fallbackLines: turns.filter((t) => t.fallback).length,
     confessions: turns.filter((t) => t.confess).length,
     metaLeaks: turns.filter((t) => t.meta).length,
+    weakDenials: turns.filter((t) => t.weakDenial).length,
     guardProblems: Object.entries(turns.flatMap((t) => t.guardFirst.map((p) => p.split(':')[0])).reduce((m, k) => ((m[k] = (m[k] || 0) + 1), m), {})),
     rateLimitWaits: { turns: turns.filter((t) => t.waitMs).length, totalS: Math.round(turns.reduce((a, t) => a + (t.waitMs || 0), 0) / 1000) },
     turnMs: { p50: pct(lat, 0.5), p95: pct(lat, 0.95), max: lat.length ? Math.max(...lat) : null },
