@@ -108,7 +108,7 @@ function makeSuspect(backend, c, opts) { return backend === 'mock' ? mockSuspect
 async function answerTurn(c, messages, ask, opts = {}) {
   const gap = opts.gapMs || 0;
   let t0 = Date.now();
-  let reply = await ask(messages);
+  let reply = A.speakable(await ask(messages));
   let ms = Date.now() - t0;
   if (gap) await sleep(gap);
   const g1 = A.guardReply(c, reply);
@@ -117,7 +117,7 @@ async function answerTurn(c, messages, ask, opts = {}) {
   if (!g1.ok) { // re-ask once instead of letting a second, accidental lie through
     retried = true;
     const fix = [...messages, { role: 'assistant', content: reply }, { role: 'user', content: `(Director, not the detective: your reply mentioned ${g1.problems.join('; ')}, which is not in your account. Answer the detective's last question again using only your account.)` }];
-    t0 = Date.now(); reply = await ask(fix); ms += Date.now() - t0;
+    t0 = Date.now(); reply = A.speakable(await ask(fix)); ms += Date.now() - t0;
     if (gap) await sleep(gap);
     g2 = A.guardReply(c, reply);
     if (!g2.ok) reply = FALLBACK; // never let it through

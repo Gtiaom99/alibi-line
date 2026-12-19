@@ -86,6 +86,10 @@ let odd = 1080; while ([...known, c.crimeAt].some((k) => Math.abs(k - odd) <= 10
 check('guard flags an invented time', !A.guardReply(c, `I left at ${A.fmt(odd)}.`).ok, A.fmt(odd));
 const stranger = ['Marta Ruiz', 'Dev Okafor', 'Lena Hart', 'Tomás Vidal', 'Ines Park', 'Hugo Brandt', 'Sana Mirza', 'Oskar Lind'].find((p) => !brief.includes(p) && !brief.includes(p.split(' ')[0]));
 check('guard flags an invented person', !A.guardReply(c, `${stranger} was there too.`).ok, stranger);
+// real-model typography (Groq gpt-oss, 2026-12-19): narrow no-break spaces, non-breaking hyphens, *markdown*
+check('guard flags an invented tram line written with U+202F', !A.guardReply(c, `I took tram\u202f${unusedLine} home.`).ok);
+check('guard flags an invented time written with U+202F', !A.guardReply(c, `I left at\u202f${A.fmt(odd)}.`).ok);
+check('speakable: plain spaces, hyphens, no markdown', A.speakable('I took tram\u202f9, 19:40\u201120:45, saw *The Glass Orchard*.') === 'I took tram 9, 19:40-20:45, saw The Glass Orchard.');
 check('guard passes "I don\'t remember"', A.guardReply(c, "I don't remember, detective. Why does it matter?").ok);
 
 // 11. Speed: building a case must be instant for a phone call.

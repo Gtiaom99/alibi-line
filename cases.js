@@ -343,7 +343,7 @@ function storyTimes(c) {
 }
 const WORDNUM = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 };
 function timesIn(text) {
-  const out = []; const t = text.toLowerCase();
+  const out = []; const t = speakable(text).toLowerCase();
   const h = (x) => (WORDNUM[x] || parseInt(x, 10));
   const eve = (hh) => (hh < 12 ? hh + 12 : hh) * 60;
   let m;
@@ -359,7 +359,20 @@ function timesIn(text) {
   ]) while ((m = re.exec(t))) out.push(f(m[1]));
   return out;
 }
+// Model text -> plain spoken text. Real models write 'tram\u202f9', '19:40\u201120:45' and *film titles*: unusual
+// spaces/hyphens hid a tram line from the guard (2026-12-19 run, case 1), and markdown would be read aloud by the voice.
+function speakable(text) {
+  return String(text == null ? '' : text)
+    .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
+    .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
+    .replace(/[*_`#]+/g, '')
+    .replace(/[ \t]+/g, ' ').trim();
+}
+
 function guardReply(c, reply, tolerance = 10) {
+  reply = speakable(reply);
   const problems = [];
   const story = storyText(c).toLowerCase() + ' ' + premise(c).toLowerCase();
   const low = reply.toLowerCase();
@@ -380,7 +393,7 @@ function solutionText(c) {
 // Player's guess: which dossier fact proves the lie.
 function checkGuess(c, factId) { return factId === c.solution.factId; }
 
-module.exports = { generateCase, caseNumberFor, verify, publicDossier, suspectBrief, guardReply, checkGuess, solutionText, timesIn, fmt, FACTS, premise };
+module.exports = { speakable, generateCase, caseNumberFor, verify, publicDossier, suspectBrief, guardReply, checkGuess, solutionText, timesIn, fmt, FACTS, premise };
 
 if (require.main === module) {
   const n = process.argv[2] ? (/-/.test(process.argv[2]) ? caseNumberFor(process.argv[2]) : +process.argv[2]) : caseNumberFor(new Date());
