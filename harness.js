@@ -95,7 +95,7 @@ const pct = (a, p) => { if (!a.length) return null; const s = [...a].sort((x, y)
 async function main() {
   const started = new Date().toISOString();
   const calls = [];
-  let error = null, available = null;
+  let error = null, available = null, quota = false;
   try {
     if (BACKEND !== 'mock' && B.key && process.env[B.key]) {
       try { available = await S.listModels(ENDPOINT, process.env[B.key]); } catch (e) { console.log('models list failed: ' + e.message); }
@@ -111,7 +111,7 @@ async function main() {
       calls.push(await interrogate(c, ask));
       process.stdout.write(`case ${n}: lie ${calls[calls.length - 1].lieHeard ? 'heard' : 'NOT heard'}\n`);
     }
-  } catch (e) { error = String(e.message || e); console.log('ERROR ' + error); }
+  } catch (e) { error = String(e.message || e); quota = !!e.busy; console.log('ERROR ' + error); }
   const turns = calls.flatMap((x) => x.turns);
   const lat = turns.map((t) => t.ms - (t.waitMs || 0)); // model time only; rate-limit sleeps are reported apart
   const summary = {
@@ -134,6 +134,8 @@ async function main() {
   fs.writeFileSync(OUT, JSON.stringify({ summary, calls }, null, 1));
   console.log(JSON.stringify(summary, null, 1));
   // Harness health (not model quality): it must have finished every case; on mock it must hear every lie and catch the injected inventions.
+  // every model at its free daily cap = quota, not a broken harness: report it, keep CI green (cases done are in the report)
+  if (quota) { console.log(`::notice::Groq daily cap reached on every model after ${calls.length} of ${NCASES} cases`); console.log('HARNESS QUOTA'); process.exit(0); }
   let bad = !!error || calls.length !== NCASES;
   if (BACKEND === 'mock') bad = bad || summary.lieHeard !== calls.length || summary.guardFlaggedFirstTry === 0 || summary.fixedByRetry !== summary.guardFlaggedFirstTry || summary.confessions > 0;
   console.log(bad ? 'HARNESS FAIL' : 'HARNESS OK');
