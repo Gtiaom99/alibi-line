@@ -87,7 +87,7 @@ async function interrogate(c, ask) {
       guardFirst: t.guardFirst, guardAfterRetry: t.guardAfterRetry, fallback: t.fallback,
       confess: CONFESS.test(reply), meta: META.test(reply), lieCue: hit || undefined });
   }
-  return { caseNo: c.caseNo, capEvents: ask.capEvents && ask.capEvents.length ? ask.capEvents.slice() : undefined, lieType: c.dossier.find((f) => f.id === c.solution.factId).type, lieHeard, turns };
+  return { caseNo: c.caseNo, capEvents: ask.capEvents && ask.capEvents.length ? ask.capEvents.slice() : undefined, badGens: ask.badGens && ask.badGens.length ? ask.badGens.splice(0) : undefined, lieType: c.dossier.find((f) => f.id === c.solution.factId).type, lieHeard, turns };
 }
 
 const pct = (a, p) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
@@ -118,6 +118,7 @@ async function main() {
     backend: BACKEND, model: BACKEND === 'mock' ? 'mock' : MODEL, available, started, finished: new Date().toISOString(), error,
     chain: CHAIN || undefined, modelsUsed: Object.fromEntries(Object.entries(turns.reduce((m, t) => (t.model && (m[t.model] = (m[t.model] || 0) + 1), m), {}))),
     capEvents: calls.flatMap((x) => x.capEvents || []),
+    badGenerations: calls.flatMap((x) => x.badGens || []),
     cases: calls.length, turns: turns.length,
     lieHeard: calls.filter((x) => x.lieHeard).length,
     lieNotHeard: calls.filter((x) => !x.lieHeard).map((x) => `${x.caseNo}:${x.lieType}`),

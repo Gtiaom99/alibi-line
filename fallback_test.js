@@ -73,6 +73,33 @@ const ok = (name, cond, extra = '') => { console.log(`${cond ? 'PASS' : 'FAIL'} 
   const t2 = await fetch(base + '/token');
   ok('cap over -> /token works again', t2.status === 200, String(t2.status));
   srv.server.close(); srv.wss.close(); api.close();
+
+  // bad generations: qwen3 on Groq sometimes answers 400 tool_use_failed (no tools were sent); 5xx likewise
+  const bad = []; let badMode = 'once';
+  const api2 = http.createServer((req, res) => {
+    let body = ''; req.on('data', (d) => (body += d)); req.on('end', () => {
+      const j = JSON.parse(body); bad.push(j.model);
+      const fail = j.model === 'model-q' && (badMode === 'always' || bad.filter((m) => m === 'model-q').length === 1);
+      if (fail || (badMode === 'all' )) {
+        res.writeHead(badMode === 'all' && j.model === 'model-r' ? 503 : 400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: { message: 'Tool choice is none, but model called a tool', type: 'invalid_request_error', code: 'tool_use_failed', failed_generation: '{"name":"final"}' } }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'At the cafe.' } }] }));
+    });
+  });
+  await new Promise((r) => api2.listen(0, '127.0.0.1', r));
+  const opts2 = { token: 'test', endpoint: `http://127.0.0.1:${api2.address().port}/v1/chat/completions`, models: ['model-q', 'model-r'] };
+  const askQ = S.apiSuspect('groq', opts2);
+  const q1 = await askQ([{ role: 'user', content: 'Where?' }]);
+  ok('tool_use_failed once -> same model asked again and answers', q1 === 'At the cafe.' && askQ.model === 'model-q' && bad.join() === 'model-q,model-q' && askQ.badGens.length === 1 && askQ.badGens[0].code === 'tool_use_failed', bad.join());
+  badMode = 'always'; bad.length = 0;
+  const q2 = await askQ([{ role: 'user', content: 'Then?' }]);
+  ok('tool_use_failed twice -> next model answers, nothing marked capped', q2 === 'At the cafe.' && askQ.model === 'model-r' && bad.join() === 'model-q,model-q,model-r' && !S.isCapped('model-q'), bad.join());
+  badMode = 'all'; bad.length = 0; err = null;
+  try { await askQ([{ role: 'user', content: 'Again?' }]); } catch (e) { err = e; }
+  ok('every model gives bad generations -> clear error, not busy, 4 requests', err && !err.busy && /no usable answer/.test(err.message) && bad.length === 4, (err && err.message.slice(0, 70)) + ' ' + bad.join());
+  api2.close();
   console.log(fails ? `${fails} FAILED` : 'ALL PASS');
   process.exit(fails ? 1 : 0);
 })().catch((e) => { console.log('FAIL crashed: ' + e.stack); process.exit(1); });

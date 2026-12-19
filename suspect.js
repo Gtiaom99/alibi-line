@@ -92,10 +92,10 @@ function apiSuspect(backend, opts = {}) {
   const endpoint = opts.endpoint || process.env.ALIBI_ENDPOINT || B.endpoint;
   const maxWait = opts.maxRetryWaitS || 90;
   const fn = async (messages) => {
-    let last429 = '';
+    let last429 = '', lastSoft = '';
     for (const model of models) {
       if (isCapped(model)) continue;
-      let dailyCap = false;
+      let dailyCap = false, soft = 0;
       for (let attempt = 0; attempt < 8 && !dailyCap; attempt++) {
         const r = await fetch(endpoint, {
           method: 'POST', redirect: 'manual',
@@ -112,19 +112,32 @@ function apiSuspect(backend, opts = {}) {
           fn.waits++; fn.waitedMs += Math.min(wait, maxWait) * 1000; // so reports can tell throttling from model time
           await sleep(Math.min(wait, maxWait) * 1000); continue;
         }
-        if (!r.ok) throw new Error(`models API ${r.status}: ${(await r.text()).slice(0, 200)}`);
+        if (!r.ok) {
+          const t = (await r.text()).slice(0, 300);
+          // qwen3 on Groq sometimes emits a tool call although no tools are sent -> 400 tool_use_failed (harness run
+          // 50504204557 stopped on it after 12 good turns). Also 5xx. Not the caller's fault: ask again (2 tries per
+          // model), then let the next model answer, so one bad generation does not drop a phone call.
+          if (r.status >= 500 || /tool_use_failed|failed_generation/.test(t)) {
+            fn.badGens.push({ model, status: r.status, code: (t.match(/"code":"([a-z_]+)"/) || [])[1] || '' });
+            if (++soft < 2) continue;
+            lastSoft = `${model} ${r.status}: ${t.slice(0, 160)}`; break;
+          }
+          throw new Error(`models API ${r.status}: ${t.slice(0, 200)}`);
+        }
         const raw = await r.text();
         let j;
         try { j = JSON.parse(raw); } catch (e) { throw new Error(`models API ${r.status} ${r.headers.get('content-type')} not JSON: ${raw.slice(0, 200)}`); }
         fn.model = model;
         return (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '').trim();
       }
+      if (soft >= 2) continue;
       if (!dailyCap) throw new Error('models API: rate limited (' + last429 + ')');
     }
+    if (lastSoft && !last429) throw new Error('models API: no usable answer from any model (' + lastSoft + ')');
     const e = new Error('all models at their daily limit (' + (last429 || models.join(', ') + ' capped') + ')');
     e.busy = true; throw e;
   };
-  fn.model = null; fn.capEvents = [];
+  fn.model = null; fn.capEvents = []; fn.badGens = [];
   fn.waits = 0; fn.waitedMs = 0;
   return fn;
 }
