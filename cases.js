@@ -361,8 +361,14 @@ function timesIn(text) {
 }
 // Model text -> plain spoken text. Real models write 'tram\u202f9', '19:40\u201120:45' and *film titles*: unusual
 // spaces/hyphens hid a tram line from the guard (2026-12-19 run, case 1), and markdown would be read aloud by the voice.
+// 'tram nine' -> 'tram 9': qwen3.8 writes tram numbers as words (Groq run 2026-12-19, case 6), and the guard only knew digits,
+// so an invented 'tram five' slipped through while 'tram 5' was caught. The voice reads 'tram 9' the same way.
+const NUMWORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve',
+  'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty'];
+const TRAM_WORD = new RegExp(`\\b(trams?|line|number)(\\s+(?:number\\s+|no\\.?\\s*)?)(${NUMWORDS.join('|')})\\b`, 'gi');
 function speakable(text) {
   return String(text == null ? '' : text)
+    .replace(TRAM_WORD, (m, w, sp, n) => w + sp + NUMWORDS.indexOf(n.toLowerCase()))
     .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
     .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
     .replace(/[\u2010-\u2015\u2212]/g, '-')

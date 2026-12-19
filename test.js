@@ -89,6 +89,13 @@ check('guard flags an invented person', !A.guardReply(c, `${stranger} was there 
 // real-model typography (Groq gpt-oss, 2026-12-19): narrow no-break spaces, non-breaking hyphens, *markdown*
 check('guard flags an invented tram line written with U+202F', !A.guardReply(c, `I took tram\u202f${unusedLine} home.`).ok);
 check('guard flags an invented time written with U+202F', !A.guardReply(c, `I left at\u202f${A.fmt(odd)}.`).ok);
+{ // qwen3.8 says 'tram nine' (Groq run 2026-12-19 case 6): the guard must read number words like digits
+  const c6 = A.generateCase(6);
+  check('speakable: tram number words become digits', A.speakable('I took Tram nine, then tram number two.') === 'I took Tram 9, then tram number 2.');
+  check('guard: an invented tram written as a word is caught', !A.guardReply(c6, 'I took tram five at 20:10.').ok);
+  check('guard: the real tram written as a word passes', A.guardReply(c6, 'I took tram nine at 20:10.').ok);
+  check('speakable: other number words untouched', A.speakable('I was one of two people.') === 'I was one of two people.');
+}
 check('speakable: plain spaces, hyphens, no markdown', A.speakable('I took tram\u202f9, 19:40\u201120:45, saw *The Glass Orchard*.') === 'I took tram 9, 19:40-20:45, saw The Glass Orchard.');
 check('guard passes "I don\'t remember"', A.guardReply(c, "I don't remember, detective. Why does it matter?").ok);
 
