@@ -11,8 +11,8 @@ const BACKENDS = {
 
 // Groq retires models (llama-3.3-70b-versatile answered 404 model_not_found on 2026-12-19): when the wanted model is not
 // in the account's /models list, take the first available model from this list, else the first text model.
-// gpt-oss-20b first (2026-12-19): 5 cases, 0 confessions, lie spoken 5/5, 0.2-0.4 s per reply; gpt-oss-120b's free tier
-// stops at 100 requests/day (~8 calls), too few for a public game.
+// gpt-oss-20b first (2026-12-19): 8 cases, 0 confessions, lie spoken 8/8, ~0.35 s per reply (p95 0.7 s). On Groq's free
+// tier BOTH gpt-oss models stop at 100 requests/day each (~8 calls), so a public game needs a fallback across models.
 const PREFERRED = ['openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'moonshotai/kimi-k2-instruct-0905', 'moonshotai/kimi-k2-instruct',
   'meta-llama/llama-4-maverick-17b-128e-instruct', 'qwen/qwen3-32b', 'meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.1-8b-instant'];
 function pickModel(available, wanted) {
