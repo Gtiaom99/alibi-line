@@ -78,6 +78,7 @@ function apiSuspect(backend, opts = {}) {
   const endpoint = opts.endpoint || process.env.ALIBI_ENDPOINT || B.endpoint;
   const maxWait = opts.maxRetryWaitS || 90;
   return async (messages) => {
+    let last429 = '';
     for (let attempt = 0; attempt < 8; attempt++) {
       const r = await fetch(endpoint, {
         method: 'POST', redirect: 'manual',
@@ -85,14 +86,19 @@ function apiSuspect(backend, opts = {}) {
         body: JSON.stringify(requestBody(model, messages)),
       });
       if (r.status >= 300 && r.status < 400) throw new Error(`models API redirect ${r.status} -> ${r.headers.get('location')}`);
-      if (r.status === 429) { const wait = +(r.headers.get('retry-after') || 20); await sleep(Math.min(wait, maxWait) * 1000); continue; }
+      if (r.status === 429) {
+        const wait = +(r.headers.get('retry-after') || 20);
+        last429 = `retry-after ${wait}s: ${(await r.text()).replace(/\s+/g, ' ').slice(0, 220)}`;
+        if (wait > 600) break; // a daily limit: waiting inside one run will not help
+        await sleep(Math.min(wait, maxWait) * 1000); continue;
+      }
       if (!r.ok) throw new Error(`models API ${r.status}: ${(await r.text()).slice(0, 200)}`);
       const raw = await r.text();
       let j;
       try { j = JSON.parse(raw); } catch (e) { throw new Error(`models API ${r.status} ${r.headers.get('content-type')} not JSON: ${raw.slice(0, 200)}`); }
       return (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '').trim();
     }
-    throw new Error('models API: rate limited 8 times');
+    throw new Error('models API: rate limited (' + last429 + ')');
   };
 }
 
