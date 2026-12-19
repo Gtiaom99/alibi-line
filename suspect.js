@@ -59,6 +59,15 @@ function mockSuspect(c, opts = {}) {
   };
 }
 
+// Reasoning models (gpt-oss, qwen3) spend output tokens on hidden thinking first: with max_tokens 120 the spoken reply
+// came back cut mid-sentence or empty (Groq run 2026-12-19, 8 cases). Keep their thinking short and leave room for it.
+function requestBody(model, messages) {
+  const b = { model, messages, temperature: 0.7, max_tokens: 120 };
+  if (/gpt-oss/.test(model)) Object.assign(b, { reasoning_effort: 'low', include_reasoning: false, max_tokens: 800 });
+  else if (/qwen3/.test(model)) Object.assign(b, { reasoning_effort: 'none', max_tokens: 160 });
+  return b;
+}
+
 // OpenAI-compatible chat completion. Retries on 429 (free tiers are rate-limited).
 function apiSuspect(backend, opts = {}) {
   const B = BACKENDS[backend];
@@ -69,11 +78,11 @@ function apiSuspect(backend, opts = {}) {
   const endpoint = opts.endpoint || process.env.ALIBI_ENDPOINT || B.endpoint;
   const maxWait = opts.maxRetryWaitS || 90;
   return async (messages) => {
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       const r = await fetch(endpoint, {
         method: 'POST', redirect: 'manual',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
-        body: JSON.stringify({ model, messages, temperature: 0.7, max_tokens: 120 }),
+        body: JSON.stringify(requestBody(model, messages)),
       });
       if (r.status >= 300 && r.status < 400) throw new Error(`models API redirect ${r.status} -> ${r.headers.get('location')}`);
       if (r.status === 429) { const wait = +(r.headers.get('retry-after') || 20); await sleep(Math.min(wait, maxWait) * 1000); continue; }
@@ -83,7 +92,7 @@ function apiSuspect(backend, opts = {}) {
       try { j = JSON.parse(raw); } catch (e) { throw new Error(`models API ${r.status} ${r.headers.get('content-type')} not JSON: ${raw.slice(0, 200)}`); }
       return (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '').trim();
     }
-    throw new Error('models API: rate limited 4 times');
+    throw new Error('models API: rate limited 8 times');
   };
 }
 
@@ -110,4 +119,4 @@ async function answerTurn(c, messages, ask, opts = {}) {
   return { reply, first: retried ? first : undefined, ms, guardFirst: g1.problems, guardAfterRetry: retried ? g2.problems : undefined, fallback: retried && !g2.ok };
 }
 
-module.exports = { pickModel, listModels, PREFERRED, BACKENDS, FALLBACK, systemPrompt, mockSuspect, apiSuspect, makeSuspect, answerTurn };
+module.exports = { requestBody, pickModel, listModels, PREFERRED, BACKENDS, FALLBACK, systemPrompt, mockSuspect, apiSuspect, makeSuspect, answerTurn };
