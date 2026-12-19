@@ -13,7 +13,7 @@ const ok = (n, c, x = '') => { c ? pass++ : fail++; console.log((c ? 'PASS ' : '
   const base = `http://127.0.0.1:${s.server.address().port}/`;
   const c = A.generateCase(todayCaseNo(NOW));
   const sol = c.solution.factId, wrongId = sol === 1 ? 2 : 1;
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] });
   const errors = [];
   for (const [name, vp] of [['phone', { width: 375, height: 812 }], ['desktop', { width: 1280, height: 900 }]]) {
     const ctx = await browser.newContext({ viewport: vp });
@@ -48,6 +48,47 @@ const ok = (n, c, x = '') => { c ? pass++ : fail++; console.log((c ? 'PASS ' : '
     }
     await ctx.close();
   }
+  ok('browser-call button hidden when not configured', await (async () => { const x = await browser.newPage(); await x.goto(base); await x.waitForSelector('#facts li'); const h = await x.isHidden('#webcall'); await x.close(); return h; })());
+  // ---- browser calling (fake Twilio Device: checks the page's call flow without a real call) ----
+  const WEB = { accountSid: 'AC' + '0'.repeat(32), keySid: 'SK' + '1'.repeat(32), keySecret: 's', appSid: 'AP' + '2'.repeat(32) };
+  const s2 = createServer({ backend: 'mock', now: () => NOW, log: () => {}, phone: '+1 555 010 0199', webCall: WEB });
+  await new Promise((r) => s2.server.listen(0, '127.0.0.1', r));
+  const base2 = `http://127.0.0.1:${s2.server.address().port}/`;
+  const ctx3 = await browser.newContext({ viewport: { width: 375, height: 812 } });
+  await ctx3.addInitScript(() => {
+    window.__calls = [];
+    class FakeCall { constructor() { this.h = {}; } on(e, f) { this.h[e] = f; } disconnect() { window.__calls.push('hangup'); this.h.disconnect && this.h.disconnect(); } }
+    window.Twilio = { Device: class { constructor(token) { window.__calls.push('device:' + token.split('.').length); } on() {} async connect(o) { window.__calls.push('connect:' + o.params.caseNo); const c = new FakeCall(); window.__call = c; setTimeout(() => c.h.accept && c.h.accept(), 50); return c; } destroy() { window.__calls.push('destroy'); } } };
+  });
+  const w = await ctx3.newPage();
+  w.on('pageerror', (e) => errors.push(e.message));
+  await w.goto(base2); await w.waitForSelector('#facts li');
+  ok('browser-call button shown when configured', await w.isVisible('#webcall'));
+  await w.screenshot({ path: `${OUT}/alibi-webcall-idle.png`, fullPage: true });
+  await w.click('#webcall');
+  await w.waitForFunction(() => /On the line/.test(document.getElementById('callstate').textContent));
+  ok('call connects with a 3-part token and today\'s case', (await w.evaluate(() => window.__calls.join())) === `device:3,connect:${c.caseNo}`, await w.evaluate(() => window.__calls.join()));
+  ok('button turns into Hang up', (await w.innerText('#webcall')).trim() === 'Hang up', await w.innerText('#webcall'));
+  await w.waitForTimeout(1100);
+  await w.screenshot({ path: `${OUT}/alibi-webcall-live.png`, fullPage: true });
+  await w.click('#webcall');
+  await w.waitForFunction(() => /Call ended/.test(document.getElementById('callstate').textContent));
+  ok('hang up -> idle again, device destroyed', (await w.evaluate(() => window.__calls.join())).endsWith('hangup,destroy') && (await w.textContent('#webcall')).includes('from your browser'));
+  // the same page with the REAL Twilio SDK: it must load from /sdk and fail gracefully on our fake token
+  const ctx4 = await browser.newContext({ viewport: { width: 375, height: 812 } });
+  const r = await ctx4.newPage();
+  const consoleErr = [];
+  r.on('pageerror', (e) => consoleErr.push(e.message));
+  await r.goto(base2); await r.waitForSelector('#facts li');
+  await r.click('#webcall');
+  await r.waitForFunction(() => window.Twilio && window.Twilio.Device, null, { timeout: 15000 });
+  ok('real Voice SDK loads from /sdk/twilio.min.js', true);
+  await r.waitForFunction(() => /dropped|Could not|Allow|busy|did not/.test(document.getElementById('callstate').textContent), null, { timeout: 30000 }).catch(() => {});
+  const msg = await r.textContent('#callstate');
+  console.log('INFO real-SDK state: ' + msg);
+  ok('fake token -> readable error, button usable again', /dropped|Could not|Allow|busy|did not/.test(msg) && !(await r.isDisabled('#webcall')), msg);
+  console.log('INFO real-SDK page errors: ' + (consoleErr.join(' | ') || 'none'));
+  await ctx3.close(); await ctx4.close(); s2.server.close(); s2.wss.close();
   ok('no page errors', errors.length === 0, errors.join('; '));
   await browser.close(); s.server.close(); s.wss.close();
   console.log(`${pass} PASS, ${fail} FAIL`); process.exit(fail ? 1 : 0);

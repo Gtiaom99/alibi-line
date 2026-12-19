@@ -40,8 +40,15 @@ node cases.js 2027-01-25                  # that day's dossier, suspect brief an
   accusations via `POST /guess`, then the answer with the suspect's own words and a spoiler-free share line
   (`Alibi Line #25 / Caught the lie on accusation 2 of 3`); progress + streak in localStorage. Loading the page also wakes
   a free host that sleeps, before the player dials.
-- `page_test.js` — local browser test (Playwright): phone + desktop, wrong then right guess, 3 wrong, reload.
-- `server_test.js` — 39 offline checks with a real websocket client (Node's built-in WebSocket) and the mock suspect.
+- Browser calling: when `TWILIO_ACCOUNT_SID`, `TWILIO_API_KEY_SID`, `TWILIO_API_KEY_SECRET` and `TWILIO_TWIML_APP_SID`
+  are set, the page shows "Call from your browser". `GET /token` signs a 10-minute Twilio Voice access token (outgoing
+  calls through the TwiML App, whose Voice URL is `https://HOST/voice`; byte-identical to twilio-node's AccessToken for the
+  same inputs); the Twilio Voice JS SDK 2.19.1 is served from `node_modules` at `/sdk/twilio.min.js`. Each browser call
+  uses Twilio credit, so tokens are capped: `ALIBI_WEB_CALLS_PER_DAY` (default 10, all players) and 3 per IP per 10 min.
+  No IPs or identities are logged.
+- `page_test.js` — local browser test (Playwright): phone + desktop, wrong then right guess, 3 wrong, reload, browser
+  call flow with a fake Twilio Device, and the real SDK loading from `/sdk` and failing cleanly on a fake token.
+- `server_test.js` — 53 offline checks with a real websocket client (Node's built-in WebSocket) and the mock suspect.
 
 ## Deploy (free)
 
@@ -55,6 +62,8 @@ node cases.js 2027-01-25                  # that day's dossier, suspect brief an
 - Twilio: trial numbers only accept calls from numbers verified in the account (changelog Oct 2023); ConversationRelay
   needs the "Predictive and Generative AI/ML Features Addendum" accepted (Voice > Settings; error 95250 otherwise).
   Phone number "A call comes in" webhook = `https://HOST/voice` (POST). Then set `ALIBI_PHONE` and `TWILIO_AUTH_TOKEN` on Render.
+  For browser calling: a TwiML App with Voice URL `https://HOST/voice`, an API key (Standard), then the 4 `TWILIO_*`
+  values above on Render.
 - WebSocket message names (setup/customParameters, prompt/voicePrompt/last, interrupt/utteranceUntilInterrupt, text/token/last,
   end) match Twilio's websocket-messages docs as quoted by search results on 2026-12-18 (twilio.com itself is blocked here).
 
@@ -67,5 +76,5 @@ node cases.js 2027-01-25                  # that day's dossier, suspect brief an
 3. `verify()` checks every fact against every part of the story: exactly one broken pair, the planted one.
 
 ## Status and next steps
-Built and tested offline: case generator (730 days verified), model harness, phone server, case page.
+Built and tested offline: case generator (730 days verified), model harness, phone server, case page, browser calling.
 Not yet done: a real model run on many cases, the first real phone call, a demo video.

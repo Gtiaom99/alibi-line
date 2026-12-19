@@ -8,6 +8,23 @@ const BACKENDS = {
   github: { endpoint: 'https://models.github.ai/inference/chat/completions', model: 'openai/gpt-4.1-mini', key: 'GITHUB_TOKEN', gap: 4500 },
   groq: { endpoint: 'https://api.groq.com/openai/v1/chat/completions', model: 'llama-3.3-70b-versatile', key: 'GROQ_API_KEY', gap: 2500 },
 };
+
+// Groq retires models (llama-3.3-70b-versatile answered 404 model_not_found on 2026-12-19): when the wanted model is not
+// in the account's /models list, take the first available model from this list, else the first text model.
+const PREFERRED = ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'moonshotai/kimi-k2-instruct-0905', 'moonshotai/kimi-k2-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct', 'qwen/qwen3-32b', 'openai/gpt-oss-20b', 'meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.1-8b-instant'];
+function pickModel(available, wanted) {
+  if (!available || !available.length || available.includes(wanted)) return wanted;
+  const hit = PREFERRED.find((m) => available.includes(m));
+  if (hit) return hit;
+  return available.find((m) => !/whisper|guard|tts|playai|orpheus|distil|safeguard|compound|prompt/i.test(m)) || wanted;
+}
+async function listModels(endpoint, key) {
+  const r = await fetch(endpoint.replace(/\/chat\/completions$/, '/models'), { headers: { Authorization: `Bearer ${key}` } });
+  if (!r.ok) throw new Error(`models list ${r.status}`);
+  const j = await r.json();
+  return (j.data || []).filter((m) => m.active !== false).map((m) => m.id).sort();
+}
 const FALLBACK = "I'm sorry, detective, I don't remember that part.";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fmt = A.fmt;
@@ -93,4 +110,4 @@ async function answerTurn(c, messages, ask, opts = {}) {
   return { reply, first: retried ? first : undefined, ms, guardFirst: g1.problems, guardAfterRetry: retried ? g2.problems : undefined, fallback: retried && !g2.ok };
 }
 
-module.exports = { BACKENDS, FALLBACK, systemPrompt, mockSuspect, apiSuspect, makeSuspect, answerTurn };
+module.exports = { pickModel, listModels, PREFERRED, BACKENDS, FALLBACK, systemPrompt, mockSuspect, apiSuspect, makeSuspect, answerTurn };

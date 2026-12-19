@@ -9,6 +9,7 @@
   :root { --bg: #f4efe6; --paper: #fffdf8; --ink: #1d1b18; --muted: #6b645a; --line: #d9d0c1; --accent: #a3341f; --ok: #2f6b3a; --bad: #a3341f; --pick: #f1e3c8; }
   @media (prefers-color-scheme: dark) { :root { --bg: #14130f; --paper: #1e1c17; --ink: #efe9dd; --muted: #a59c8d; --line: #3a362e; --accent: #e0775f; --ok: #7cc48a; --bad: #e0775f; --pick: #3a2f1e; } }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.5 Georgia, 'Times New Roman', serif; }
   main { max-width: 640px; margin: 0 auto; padding: 20px 16px 48px; }
   header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; border-bottom: 2px solid var(--ink); padding-bottom: 8px; }
@@ -18,6 +19,10 @@
   .premise { font-size: 18px; margin: 0; }
   .call { display: block; text-align: center; margin-top: 12px; padding: 14px; border-radius: 6px; background: var(--ink); color: var(--bg);
     font: 700 20px/1.2 system-ui, sans-serif; text-decoration: none; }
+  button.call { width: 100%; border: 0; cursor: pointer; }
+  button.call.live { background: var(--accent); color: #fff; }
+  button.call.live small { display: none; }
+  .callstate { font: 14px/1.4 system-ui, sans-serif; color: var(--muted); text-align: center; margin: 8px 0 0; min-height: 1.4em; }
   .call small { display: block; font-weight: 400; font-size: 13px; opacity: .8; margin-top: 4px; }
   .hint { color: var(--muted); font: 14px/1.45 system-ui, sans-serif; margin: 8px 0 0; }
   h2 { font: 700 15px/1 system-ui, sans-serif; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
@@ -49,7 +54,9 @@
 
   <section class="card">
     <p class="premise" id="premise">Loading today's case…</p>
-    <a class="call" id="call" href="#" hidden>Call the suspect<small id="callno"></small></a>
+    <button class="call" id="webcall" hidden>Call from your browser<small>Free, uses your microphone</small></button>
+    <p class="callstate" id="callstate" hidden></p>
+    <a class="call" id="call" href="#" hidden>Call the suspect by phone<small id="callno"></small></a>
     <p class="hint">Their story of last night has exactly one lie in it. Ask about each part of their evening — where, when, how they got there, who they were with, what they paid. One fact below proves the lie.</p>
   </section>
 
@@ -140,11 +147,56 @@
     try { await navigator.clipboard.writeText(shareText()); $('copy').textContent = 'Copied'; } catch (e) { $('copy').textContent = 'Select the text above to copy'; }
   };
 
+  // Browser calling: Twilio Voice JS SDK, loaded only when the player presses the button.
+  let device = null, call = null, timer = null;
+  const callState = (t) => { $('callstate').hidden = false; $('callstate').textContent = t; };
+  const loadSdk = () => window.Twilio && window.Twilio.Device ? Promise.resolve() : new Promise((ok, no) => {
+    const sc = Object.assign(document.createElement('script'), { src: '/sdk/twilio.min.js', onload: ok, onerror: () => no(new Error('sdk')) });
+    document.head.append(sc);
+  });
+  function idle(msg) {
+    clearInterval(timer); call = null;
+    if (device) { try { device.destroy(); } catch (e) { /* already gone */ } device = null; }
+    $('webcall').classList.remove('live'); $('webcall').disabled = false;
+    $('webcall').firstChild.textContent = 'Call from your browser';
+    callState(msg);
+  }
+  $('webcall').onclick = async () => {
+    if (call) { call.disconnect(); return; }
+    $('webcall').disabled = true; callState('Dialling… (the line can take up to a minute to wake up)');
+    try {
+      const r = await fetch('/token', { cache: 'no-store' });
+      const t = await r.json();
+      if (!r.ok) return idle(t.error || 'The line is busy. Try again later.');
+      await loadSdk();
+      device = new window.Twilio.Device(t.token, { codecPreferences: ['opus', 'pcmu'], closeProtection: true });
+      const errText = (e) => e && /permission|NotAllowed|31208|31401|31402/i.test(String(e.code) + ' ' + e.message) ? 'Allow the microphone to call the suspect.' : 'The call dropped. Try again.';
+      device.on('error', (e) => { if (device) idle(errText(e)); });
+      const pending = device;
+      setTimeout(() => { if (device === pending && !$('webcall').classList.contains('live')) idle('No answer — the line may be waking up. Try again in a minute.'); }, 45000);
+      call = await device.connect({ params: { caseNo: String(t.caseNo) } });
+      call.on('accept', () => {
+        const t0 = Date.now();
+        $('webcall').disabled = false; $('webcall').classList.add('live');
+        $('webcall').firstChild.textContent = 'Hang up';
+        timer = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); callState(`On the line ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} — ask about each part of their evening`); }, 1000);
+        callState('On the line 0:00 — ask about each part of their evening');
+      });
+      call.on('disconnect', () => idle('Call ended. Which fact proves the lie?'));
+      call.on('cancel', () => idle('Call ended.'));
+      call.on('reject', () => idle('The suspect did not pick up. Try again.'));
+      call.on('error', (e) => idle(errText(e)));
+    } catch (e) {
+      idle(e && e.name === 'NotAllowedError' ? 'Allow the microphone to call the suspect.' : 'Could not start the call. Try again.');
+    }
+  };
+
   fetch('/case' + location.search).then((r) => r.json()).then((d) => {
     c = d;
     st = store.get('case' + c.caseNo) || { wrong: [], done: false };
     $('no').textContent = `Case #${c.caseNo}` + (c.caseNo !== c.today ? ' (past case)' : '');
     $('premise').textContent = c.premise.replace(/^Case #\d+\.\s*/, '');
+    if (c.webCall && c.caseNo === c.today) $('webcall').hidden = false;
     if (c.phone) { $('call').hidden = false; $('call').href = 'tel:' + c.phone.replace(/[^+\d]/g, ''); $('callno').textContent = c.phone; }
     render();
   }).catch(() => { $('premise').innerHTML = '<span class="err">Could not load today\'s case. Reload the page.</span>'; });

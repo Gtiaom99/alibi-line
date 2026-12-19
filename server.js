@@ -6,11 +6,16 @@
 //   GET  /case       today's public dossier (JSON, no answer; ?n= for a past case) + ALIBI_PHONE
 //   POST /guess      {caseNo, factId, reveal} -> {correct} (+ the solution when correct or reveal)
 //   GET  /health     "ok"
+//   GET  /token      browser calling: a short-lived Twilio Voice access token (only when the 4 TWILIO_* vars below are set)
+//   GET  /sdk/twilio.min.js   Twilio Voice JS SDK, served from node_modules (no third-party CDN)
 //
 // Environment: PORT (default 8080), ALIBI_BACKEND (groq | github | mock, default groq), GROQ_API_KEY,
 // PUBLIC_HOST (e.g. alibi-line.example.com; else taken from the request Host header),
 // TWILIO_AUTH_TOKEN (optional: when set, /voice rejects requests without a valid X-Twilio-Signature),
 // ALIBI_MAX_QUESTIONS (default 20), ALIBI_MAX_CALL_S (default 360).
+// Browser calling (so players and judges outside the US can call without a phone bill): TWILIO_ACCOUNT_SID, TWILIO_API_KEY_SID,
+// TWILIO_API_KEY_SECRET, TWILIO_TWIML_APP_SID (TwiML App whose Voice URL is https://HOST/voice). Every browser call costs
+// Twilio credit, so tokens are capped: ALIBI_WEB_CALLS_PER_DAY (default 10, all players) and 3 per IP per 10 minutes.
 // Privacy: caller phone numbers are never stored or logged.
 //
 // ConversationRelay message names used here (from Twilio's docs as Claude knows them; twilio.com was not reachable from
@@ -31,6 +36,38 @@ const fs = require('fs');
 const path = require('path');
 const PAGE = fs.readFileSync(path.join(__dirname, 'public', 'index.html'));
 const xml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+
+// Twilio Access Token (JWT HS256, 'twilio-fpa;v=1') with a Voice grant for outgoing calls through a TwiML App.
+function voiceToken({ accountSid, keySid, keySecret, appSid, identity, ttl = 600, now = Date.now() }) {
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const iat = Math.floor(now / 1000);
+  const head = b64({ alg: 'HS256', typ: 'JWT', cty: 'twilio-fpa;v=1' });
+  const body = b64({ jti: `${keySid}-${iat}`, grants: { identity, voice: { outgoing: { application_sid: appSid } } },
+    iat, exp: iat + ttl, iss: keySid, sub: accountSid }); // same claims and order as twilio-node's AccessToken
+  const sig = crypto.createHmac('sha256', keySecret).update(head + '.' + body).digest('base64url');
+  return head + '.' + body + '.' + sig;
+}
+
+function webCallConfig(env) {
+  const c = { accountSid: env.TWILIO_ACCOUNT_SID, keySid: env.TWILIO_API_KEY_SID, keySecret: env.TWILIO_API_KEY_SECRET, appSid: env.TWILIO_TWIML_APP_SID };
+  return Object.values(c).every(Boolean) ? c : null;
+}
+
+// Token limiter: a daily cap for everyone (resets at midnight UTC) + a small per-IP window.
+function makeLimiter({ perDay, perIp = 3, windowMs = 10 * 60 * 1000 }) {
+  let day = null, used = 0;
+  const ips = new Map();
+  return {
+    left(now) { const d = new Date(now).toISOString().slice(0, 10); if (d !== day) { day = d; used = 0; ips.clear(); } return Math.max(0, perDay - used); },
+    take(ip, now) {
+      if (!this.left(now)) return 'daily';
+      const hits = (ips.get(ip) || []).filter((t) => now - t < windowMs);
+      if (hits.length >= perIp) { ips.set(ip, hits); return 'ip'; }
+      hits.push(now); ips.set(ip, hits); used++;
+      return null;
+    },
+  };
+}
 
 function todayCaseNo(now = new Date()) { return Math.max(1, A.caseNumberFor(now)); }
 
@@ -144,6 +181,17 @@ function createServer(opts = {}) {
   const now = opts.now || (() => new Date());
   const log = opts.log || ((o) => console.log(JSON.stringify({ t: new Date().toISOString(), ...o })));
   const sessions = new Set();
+  const suspectOpts = { ...(opts.suspectOpts || {}) };
+  const B = S.BACKENDS[backend];
+  if (B && !suspectOpts.model && !process.env.ALIBI_MODEL && process.env[B.key] && opts.listModels !== false) { // providers retire models
+    S.listModels(process.env.ALIBI_ENDPOINT || B.endpoint, process.env[B.key])
+      .then((ids) => { suspectOpts.model = S.pickModel(ids, B.model); log({ event: 'model', model: suspectOpts.model }); })
+      .catch((e) => log({ event: 'models-list-failed', error: String(e.message || e).slice(0, 120) }));
+  }
+  const web = opts.webCall !== undefined ? opts.webCall : webCallConfig(process.env);
+  const limiter = makeLimiter({ perDay: +(opts.webCallsPerDay || process.env.ALIBI_WEB_CALLS_PER_DAY || 10) });
+  const sdkFile = path.join(__dirname, 'node_modules', '@twilio', 'voice-sdk', 'dist', 'twilio.min.js'); // not in the package's "exports"
+  const sdkPath = opts.sdkPath !== undefined ? opts.sdkPath : (fs.existsSync(sdkFile) ? sdkFile : null);
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -165,7 +213,23 @@ function createServer(opts = {}) {
       if (req.method === 'GET' && url.pathname === '/case') {
         const n = url.searchParams.has('n') ? Math.min(+url.searchParams.get('n') || 1, todayCaseNo(now())) : todayCaseNo(now()); // no future cases
         res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'max-age=300' });
-        return res.end(JSON.stringify({ ...A.publicDossier(A.generateCase(Math.max(1, n))), today: todayCaseNo(now()), phone: opts.phone || process.env.ALIBI_PHONE || null }));
+        return res.end(JSON.stringify({ ...A.publicDossier(A.generateCase(Math.max(1, n))), today: todayCaseNo(now()), phone: opts.phone || process.env.ALIBI_PHONE || null,
+          webCall: !!(web && sdkPath) }));
+      }
+      if (req.method === 'GET' && url.pathname === '/sdk/twilio.min.js' && sdkPath) {
+        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'max-age=86400' });
+        return fs.createReadStream(sdkPath).pipe(res);
+      }
+      if (req.method === 'GET' && url.pathname === '/token') {
+        const json = (code, o) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end(JSON.stringify(o)); };
+        if (!web || !sdkPath) return json(404, { error: 'browser calling is off' });
+        const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+        const t = now().getTime();
+        const why = limiter.take(ip, t);
+        if (why) { log({ event: 'token-refused', why }); return json(429, { error: why === 'daily' ? 'The suspect has taken enough calls from the browser today. Try again tomorrow.' : 'Too many calls in a row. Wait a few minutes.' }); }
+        const identity = 'detective-' + crypto.randomBytes(4).toString('hex');
+        log({ event: 'token', left: limiter.left(t) });
+        return json(200, { token: voiceToken({ ...web, identity, now: t }), identity, caseNo: todayCaseNo(now()) });
       }
       if (req.method === 'POST' && url.pathname === '/voice') {
         const body = await readBody(req);
@@ -202,7 +266,7 @@ function createServer(opts = {}) {
         const asked = m.customParameters && +m.customParameters.caseNo;
         const today = todayCaseNo(now());
         const caseNo = asked >= 1 && asked <= today && asked >= today - 1 ? asked : today; // a call that crosses midnight keeps its case
-        session = createSession({ backend, caseNo, send, log, suspectOpts: opts.suspectOpts });
+        session = createSession({ backend, caseNo, send, log, suspectOpts });
         sessions.add(session);
       }
       session.onMessage(raw);
@@ -219,4 +283,4 @@ if (require.main === module) {
   server.listen(port, () => console.log(`Alibi Line listening on ${port}, backend ${process.env.ALIBI_BACKEND || 'groq'}`));
 }
 
-module.exports = { createServer, createSession, twiml, greeting, twilioSignature, signatureOk, todayCaseNo };
+module.exports = { voiceToken, makeLimiter, webCallConfig, createServer, createSession, twiml, greeting, twilioSignature, signatureOk, todayCaseNo };

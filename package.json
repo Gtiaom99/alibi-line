@@ -11,6 +11,7 @@
     "test": "node test.js && node server_test.js && node harness.js --backend mock --cases 30 --out /tmp/alibi-mock.json"
   },
   "dependencies": {
+    "@twilio/voice-sdk": "2.19.1",
     "ws": "8.18.0"
   }
 }

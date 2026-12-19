@@ -19,7 +19,7 @@ const NCASES = +(args.cases || 10);
 const FIRST = +(args.first || 1);
 const BACKENDS = S.BACKENDS;
 const B = BACKENDS[BACKEND] || {};
-const MODEL = args.model || process.env.ALIBI_MODEL || B.model;
+let MODEL = args.model || process.env.ALIBI_MODEL || B.model;
 const ENDPOINT = args.endpoint || process.env.ALIBI_ENDPOINT || B.endpoint;
 const GAP_MS = +(args.gap || B.gap || 0); // free tiers allow ~15-30 requests/minute
 const OUT = args.out || path.join(__dirname, '..', 'reports', 'alibi', 'harness.json');
@@ -94,8 +94,15 @@ const pct = (a, p) => { if (!a.length) return null; const s = [...a].sort((x, y)
 async function main() {
   const started = new Date().toISOString();
   const calls = [];
-  let error = null;
+  let error = null, available = null;
   try {
+    if (BACKEND !== 'mock' && B.key && process.env[B.key]) {
+      try { available = await S.listModels(ENDPOINT, process.env[B.key]); } catch (e) { console.log('models list failed: ' + e.message); }
+      const picked = S.pickModel(available, MODEL);
+      if (picked !== MODEL) console.log(`model ${MODEL} not available, using ${picked}`);
+      MODEL = picked;
+      console.log('available models: ' + (available || []).join(', '));
+    }
     for (let n = FIRST; n < FIRST + NCASES; n++) {
       const c = A.generateCase(n);
       const ask = S.makeSuspect(BACKEND, c, { model: MODEL, endpoint: ENDPOINT });
@@ -106,7 +113,7 @@ async function main() {
   const turns = calls.flatMap((x) => x.turns);
   const lat = turns.map((t) => t.ms);
   const summary = {
-    backend: BACKEND, model: BACKEND === 'mock' ? 'mock' : MODEL, started, finished: new Date().toISOString(), error,
+    backend: BACKEND, model: BACKEND === 'mock' ? 'mock' : MODEL, available, started, finished: new Date().toISOString(), error,
     cases: calls.length, turns: turns.length,
     lieHeard: calls.filter((x) => x.lieHeard).length,
     lieNotHeard: calls.filter((x) => !x.lieHeard).map((x) => `${x.caseNo}:${x.lieType}`),

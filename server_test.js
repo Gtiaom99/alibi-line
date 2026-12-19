@@ -168,6 +168,43 @@ async function main() {
   const v = crypto.createHmac('sha1', '12345').update('https://mycompany.com/myapp.php?foo=1&bar=2' + 'CallSid' + 'CA1234567890ABCDE' + 'Caller' + '+12349013030' + 'Digits' + '1234' + 'From' + '+12349013030' + 'To' + '+18005551212').digest('base64');
   ok('signature formula matches Twilio docs example value', twilioSignature('12345', 'https://mycompany.com/myapp.php?foo=1&bar=2', { Digits: '1234', To: '+18005551212', From: '+12349013030', Caller: '+12349013030', CallSid: 'CA1234567890ABCDE' }) === v && v === '0/KCTR6DLpKmkAf8muzZqo1nDgQ=', v);
 
+  // ---- browser calling: /case flag, SDK file, /token (JWT + limits) ----
+  const { voiceToken } = require('./server.js');
+  const off = await (await fetch(`http://127.0.0.1:${S1.port}/case`)).json();
+  ok('browser calling off without TWILIO_* config', off.webCall === false);
+  ok('/token 404 when off', (await fetch(`http://127.0.0.1:${S1.port}/token`)).status === 404);
+  const WEB = { accountSid: 'AC' + '0'.repeat(32), keySid: 'SK' + '1'.repeat(32), keySecret: 'secret-xyz', appSid: 'AP' + '2'.repeat(32) };
+  const S8 = await start({ webCall: WEB, webCallsPerDay: 4 });
+  const on = await (await fetch(`http://127.0.0.1:${S8.port}/case`)).json();
+  ok('/case says webCall when configured', on.webCall === true);
+  const sdk = await fetch(`http://127.0.0.1:${S8.port}/sdk/twilio.min.js`);
+  const sdkText = await sdk.text();
+  ok('Voice SDK served locally', sdk.status === 200 && /javascript/.test(sdk.headers.get('content-type')) && sdkText.includes('Twilio.Device'), sdk.status);
+  const tr = await fetch(`http://127.0.0.1:${S8.port}/token`);
+  const tj = await tr.json();
+  const [h64, b64, jsig] = tj.token.split('.');
+  const head = JSON.parse(Buffer.from(h64, 'base64url')), claims = JSON.parse(Buffer.from(b64, 'base64url'));
+  const want = crypto.createHmac('sha256', WEB.keySecret).update(h64 + '.' + b64).digest('base64url');
+  ok('token: HS256 signature with the API key secret', tr.status === 200 && jsig === want && head.alg === 'HS256' && head.cty === 'twilio-fpa;v=1');
+  ok('token: iss=API key, sub=account, outgoing app, identity, 10 min', claims.iss === WEB.keySid && claims.sub === WEB.accountSid &&
+    claims.grants.voice.outgoing.application_sid === WEB.appSid && claims.grants.identity === tj.identity && /^detective-[0-9a-f]{8}$/.test(tj.identity) &&
+    claims.exp - claims.iat === 600 && claims.jti.startsWith(WEB.keySid + '-') && tj.caseNo === TODAY, JSON.stringify(claims));
+  ok('token: no secret or auth token inside', !Buffer.from(b64, 'base64url').toString().includes('secret-xyz'));
+  const codes = [];
+  for (let i = 0; i < 3; i++) codes.push((await fetch(`http://127.0.0.1:${S8.port}/token`)).status);
+  ok('same IP: 3 tokens per 10 min, 4th refused 429', codes.join() === '200,200,429', codes.join());
+  const other = [];
+  for (const ip of ['9.9.9.1', '9.9.9.2', '9.9.9.3']) other.push((await fetch(`http://127.0.0.1:${S8.port}/token`, { headers: { 'X-Forwarded-For': ip + ', 10.0.0.1' } })).status);
+  ok('daily cap for everyone (4): 4th token of the day refused', other.join() === '200,429,429', other.join());
+  const capMsg = await (await fetch(`http://127.0.0.1:${S8.port}/token`, { headers: { 'X-Forwarded-For': '9.9.9.9' } })).json();
+  ok('cap message readable', /enough calls/.test(capMsg.error), JSON.stringify(capMsg));
+  ok('token logs carry no IP or identity', !JSON.stringify(S8.logs).includes('9.9.9') && !JSON.stringify(S8.logs).includes('detective-'));
+  const S9 = await start({ webCall: WEB, sdkPath: null });
+  ok('no SDK installed -> browser calling off', (await (await fetch(`http://127.0.0.1:${S9.port}/case`)).json()).webCall === false);
+  const t2 = voiceToken({ ...WEB, identity: 'x', now: Date.UTC(2027, 0, 25) });
+  ok('voiceToken deterministic for a fixed time', t2 === voiceToken({ ...WEB, identity: 'x', now: Date.UTC(2027, 0, 25) }));
+  S8.server.close(); S8.wss.close(); S9.server.close(); S9.wss.close();
+
   // ---- model error path, via createSession directly ----
   const { createSession } = require('./server.js');
   const out = [];

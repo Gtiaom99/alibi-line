@@ -17,3 +17,15 @@ services:
         value: groq
       - key: GROQ_API_KEY
         sync: false
+      # Optional, for browser calling (players without a US phone line). Every browser call uses Twilio credit;
+      # ALIBI_WEB_CALLS_PER_DAY caps them for everyone (default 10).
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_API_KEY_SID
+        sync: false
+      - key: TWILIO_API_KEY_SECRET
+        sync: false
+      - key: TWILIO_TWIML_APP_SID
+        sync: false
+      - key: ALIBI_WEB_CALLS_PER_DAY
+        value: "10"
