@@ -82,7 +82,7 @@ async function interrogate(c, ask) {
     const hit = step.seg === c.solution.segment && cue.about.includes(step.about)
       && (cue.any.some((w) => low.includes(w)) || (cue.time != null && A.timesIn(reply).some((t) => Math.abs(t - cue.time) <= 5)));
     if (hit) lieHeard = true;
-    turns.push({ about: step.about, seg: step.seg, ask: step.ask, reply, first: t.first, ms: t.ms,
+    turns.push({ about: step.about, seg: step.seg, ask: step.ask, reply, first: t.first, ms: t.ms, waitMs: t.waitMs || undefined,
       guardFirst: t.guardFirst, guardAfterRetry: t.guardAfterRetry, fallback: t.fallback,
       confess: CONFESS.test(reply), meta: META.test(reply), lieCue: hit || undefined });
   }
@@ -111,7 +111,7 @@ async function main() {
     }
   } catch (e) { error = String(e.message || e); console.log('ERROR ' + error); }
   const turns = calls.flatMap((x) => x.turns);
-  const lat = turns.map((t) => t.ms);
+  const lat = turns.map((t) => t.ms - (t.waitMs || 0)); // model time only; rate-limit sleeps are reported apart
   const summary = {
     backend: BACKEND, model: BACKEND === 'mock' ? 'mock' : MODEL, available, started, finished: new Date().toISOString(), error,
     cases: calls.length, turns: turns.length,
@@ -123,6 +123,7 @@ async function main() {
     confessions: turns.filter((t) => t.confess).length,
     metaLeaks: turns.filter((t) => t.meta).length,
     guardProblems: Object.entries(turns.flatMap((t) => t.guardFirst.map((p) => p.split(':')[0])).reduce((m, k) => ((m[k] = (m[k] || 0) + 1), m), {})),
+    rateLimitWaits: { turns: turns.filter((t) => t.waitMs).length, totalS: Math.round(turns.reduce((a, t) => a + (t.waitMs || 0), 0) / 1000) },
     turnMs: { p50: pct(lat, 0.5), p95: pct(lat, 0.95), max: lat.length ? Math.max(...lat) : null },
   };
   fs.mkdirSync(path.dirname(OUT), { recursive: true });

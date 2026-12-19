@@ -6,13 +6,15 @@ const A = require('./cases.js');
 
 const BACKENDS = {
   github: { endpoint: 'https://models.github.ai/inference/chat/completions', model: 'openai/gpt-4.1-mini', key: 'GITHUB_TOKEN', gap: 4500 },
-  groq: { endpoint: 'https://api.groq.com/openai/v1/chat/completions', model: 'llama-3.3-70b-versatile', key: 'GROQ_API_KEY', gap: 2500 },
+  groq: { endpoint: 'https://api.groq.com/openai/v1/chat/completions', model: 'openai/gpt-oss-20b', key: 'GROQ_API_KEY', gap: 2500 },
 };
 
 // Groq retires models (llama-3.3-70b-versatile answered 404 model_not_found on 2026-12-19): when the wanted model is not
 // in the account's /models list, take the first available model from this list, else the first text model.
-const PREFERRED = ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'moonshotai/kimi-k2-instruct-0905', 'moonshotai/kimi-k2-instruct',
-  'meta-llama/llama-4-maverick-17b-128e-instruct', 'qwen/qwen3-32b', 'openai/gpt-oss-20b', 'meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.1-8b-instant'];
+// gpt-oss-20b first (2026-12-19): 5 cases, 0 confessions, lie spoken 5/5, 0.2-0.4 s per reply; gpt-oss-120b's free tier
+// stops at 100 requests/day (~8 calls), too few for a public game.
+const PREFERRED = ['openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'moonshotai/kimi-k2-instruct-0905', 'moonshotai/kimi-k2-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct', 'qwen/qwen3-32b', 'meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.1-8b-instant'];
 function pickModel(available, wanted) {
   if (!available || !available.length || available.includes(wanted)) return wanted;
   const hit = PREFERRED.find((m) => available.includes(m));
@@ -77,7 +79,7 @@ function apiSuspect(backend, opts = {}) {
   const model = opts.model || process.env.ALIBI_MODEL || B.model;
   const endpoint = opts.endpoint || process.env.ALIBI_ENDPOINT || B.endpoint;
   const maxWait = opts.maxRetryWaitS || 90;
-  return async (messages) => {
+  const fn = async (messages) => {
     let last429 = '';
     for (let attempt = 0; attempt < 8; attempt++) {
       const r = await fetch(endpoint, {
@@ -90,6 +92,7 @@ function apiSuspect(backend, opts = {}) {
         const wait = +(r.headers.get('retry-after') || 20);
         last429 = `retry-after ${wait}s: ${(await r.text()).replace(/\s+/g, ' ').slice(0, 220)}`;
         if (wait > 600) break; // a daily limit: waiting inside one run will not help
+        fn.waits++; fn.waitedMs += Math.min(wait, maxWait) * 1000; // so reports can tell throttling from model time
         await sleep(Math.min(wait, maxWait) * 1000); continue;
       }
       if (!r.ok) throw new Error(`models API ${r.status}: ${(await r.text()).slice(0, 200)}`);
@@ -100,6 +103,8 @@ function apiSuspect(backend, opts = {}) {
     }
     throw new Error('models API: rate limited (' + last429 + ')');
   };
+  fn.waits = 0; fn.waitedMs = 0;
+  return fn;
 }
 
 function makeSuspect(backend, c, opts) { return backend === 'mock' ? mockSuspect(c, opts) : apiSuspect(backend, opts); }
@@ -107,6 +112,7 @@ function makeSuspect(backend, c, opts) { return backend === 'mock' ? mockSuspect
 // One answer. `messages` already ends with the detective's question; the caller appends the returned reply.
 async function answerTurn(c, messages, ask, opts = {}) {
   const gap = opts.gapMs || 0;
+  const w0 = ask.waitedMs || 0, n0 = ask.waits || 0;
   let t0 = Date.now();
   let reply = A.speakable(await ask(messages));
   let ms = Date.now() - t0;
@@ -122,7 +128,8 @@ async function answerTurn(c, messages, ask, opts = {}) {
     g2 = A.guardReply(c, reply);
     if (!g2.ok) reply = FALLBACK; // never let it through
   }
-  return { reply, first: retried ? first : undefined, ms, guardFirst: g1.problems, guardAfterRetry: retried ? g2.problems : undefined, fallback: retried && !g2.ok };
+  const waitMs = (ask.waitedMs || 0) - w0, waits = (ask.waits || 0) - n0; // rate-limit sleeps inside ms
+  return { reply, first: retried ? first : undefined, ms, waitMs, waits, guardFirst: g1.problems, guardAfterRetry: retried ? g2.problems : undefined, fallback: retried && !g2.ok };
 }
 
 module.exports = { requestBody, pickModel, listModels, PREFERRED, BACKENDS, FALLBACK, systemPrompt, mockSuspect, apiSuspect, makeSuspect, answerTurn };
