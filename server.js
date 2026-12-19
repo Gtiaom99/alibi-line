@@ -95,6 +95,9 @@ function signatureOk(authToken, url, params, given) {
 }
 
 // One phone call. `send` gets the outgoing ConversationRelay messages (objects).
+const BUSY_LINE = "Sorry, detective, all our lines are busy right now. Call back later today. Goodbye.";
+// true when every model the suspect can use is at its daily cap (shared map in suspect.js)
+const linesBusy = (suspectOpts) => S.allCapped(suspectOpts.models || (suspectOpts.model ? [suspectOpts.model] : []));
 function createSession({ backend, caseNo, send, log = () => {}, suspectOpts = {} }) {
   const c = A.generateCase(caseNo);
   const ask = S.makeSuspect(backend, c, suspectOpts);
@@ -134,8 +137,9 @@ function createSession({ backend, caseNo, send, log = () => {}, suspectOpts = {}
         say(t.reply);
       } catch (e) {
         stats.errors++;
-        log({ event: 'model-error', error: String(e.message || e).slice(0, 200) });
+        log({ event: 'model-error', busy: !!e.busy, error: String(e.message || e).slice(0, 200) });
         if (my !== turnId || ended) return;
+        if (e.busy) return end('busy', BUSY_LINE); // every model is at its daily cap: say so instead of 'say again' forever
         const line = 'Sorry, the line is bad. Could you say that again?';
         messages.push({ role: 'assistant', content: line });
         say(line);
@@ -185,7 +189,7 @@ function createServer(opts = {}) {
   const B = S.BACKENDS[backend];
   if (B && !suspectOpts.model && !process.env.ALIBI_MODEL && process.env[B.key] && opts.listModels !== false) { // providers retire models
     S.listModels(process.env.ALIBI_ENDPOINT || B.endpoint, process.env[B.key])
-      .then((ids) => { suspectOpts.model = S.pickModel(ids, B.model); log({ event: 'model', model: suspectOpts.model }); })
+      .then((ids) => { suspectOpts.models = S.modelChain(ids, B.model); suspectOpts.model = suspectOpts.models[0]; log({ event: 'model', models: suspectOpts.models }); })
       .catch((e) => log({ event: 'models-list-failed', error: String(e.message || e).slice(0, 120) }));
   }
   const web = opts.webCall !== undefined ? opts.webCall : webCallConfig(process.env);
@@ -223,6 +227,7 @@ function createServer(opts = {}) {
       if (req.method === 'GET' && url.pathname === '/token') {
         const json = (code, o) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end(JSON.stringify(o)); };
         if (!web || !sdkPath) return json(404, { error: 'browser calling is off' });
+        if (backend !== 'mock' && linesBusy(suspectOpts)) { log({ event: 'token-refused', why: 'busy' }); return json(503, { error: 'All lines are busy right now. Try again later today.' }); }
         const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
         const t = now().getTime();
         const why = limiter.take(ip, t);
@@ -240,6 +245,10 @@ function createServer(opts = {}) {
           res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('forbidden');
         }
         res.writeHead(200, { 'Content-Type': 'text/xml' });
+        if (backend !== 'mock' && linesBusy(suspectOpts)) { // say it once and hang up instead of opening a call no model can answer
+          log({ event: 'voice-busy' });
+          return res.end(`<?xml version="1.0" encoding="UTF-8"?><Response><Say>${BUSY_LINE}</Say><Hangup/></Response>`);
+        }
         return res.end(twiml(host, A.generateCase(todayCaseNo(now()))));
       }
       res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('not found');
@@ -283,4 +292,4 @@ if (require.main === module) {
   server.listen(port, () => console.log(`Alibi Line listening on ${port}, backend ${process.env.ALIBI_BACKEND || 'groq'}`));
 }
 
-module.exports = { voiceToken, makeLimiter, webCallConfig, createServer, createSession, twiml, greeting, twilioSignature, signatureOk, todayCaseNo };
+module.exports = { BUSY_LINE, voiceToken, makeLimiter, webCallConfig, createServer, createSession, twiml, greeting, twilioSignature, signatureOk, todayCaseNo };

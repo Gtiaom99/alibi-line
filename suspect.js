@@ -21,6 +21,18 @@ function pickModel(available, wanted) {
   if (hit) return hit;
   return available.find((m) => !/whisper|guard|tts|playai|orpheus|distil|safeguard|compound|prompt/i.test(m)) || wanted;
 }
+// Fallback chain (2026-12-19): Groq's free tier caps each model at 100 requests/day, so when one model answers 429 with a
+// wait over 10 minutes it is marked 'capped' until then and the next model in the chain answers instead (~3x the calls a
+// day). The capped map is shared by every call in this process. qwen3 is last: its quality is not tested yet.
+const CHAIN = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'qwen/qwen3-32b'];
+function modelChain(available, wanted) {
+  const first = pickModel(available, wanted);
+  const rest = CHAIN.filter((m) => m !== first && (!available || !available.length || available.includes(m)));
+  return [first, ...rest];
+}
+const capped = new Map(); // model -> time (ms) its daily cap ends
+const isCapped = (m, t = Date.now()) => (capped.get(m) || 0) > t;
+const allCapped = (models, t = Date.now()) => models.length > 0 && models.every((m) => isCapped(m, t));
 async function listModels(endpoint, key) {
   const r = await fetch(endpoint.replace(/\/chat\/completions$/, '/models'), { headers: { Authorization: `Bearer ${key}` } });
   if (!r.ok) throw new Error(`models list ${r.status}`);
@@ -76,33 +88,43 @@ function apiSuspect(backend, opts = {}) {
   if (!B) throw new Error('unknown backend ' + backend);
   const token = opts.token || process.env[B.key];
   if (!token) throw new Error(`${B.key} missing (secret / environment variable)`);
-  const model = opts.model || process.env.ALIBI_MODEL || B.model;
+  const models = opts.models && opts.models.length ? opts.models : [opts.model || process.env.ALIBI_MODEL || B.model];
   const endpoint = opts.endpoint || process.env.ALIBI_ENDPOINT || B.endpoint;
   const maxWait = opts.maxRetryWaitS || 90;
   const fn = async (messages) => {
     let last429 = '';
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const r = await fetch(endpoint, {
-        method: 'POST', redirect: 'manual',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
-        body: JSON.stringify(requestBody(model, messages)),
-      });
-      if (r.status >= 300 && r.status < 400) throw new Error(`models API redirect ${r.status} -> ${r.headers.get('location')}`);
-      if (r.status === 429) {
-        const wait = +(r.headers.get('retry-after') || 20);
-        last429 = `retry-after ${wait}s: ${(await r.text()).replace(/\s+/g, ' ').slice(0, 220)}`;
-        if (wait > 600) break; // a daily limit: waiting inside one run will not help
-        fn.waits++; fn.waitedMs += Math.min(wait, maxWait) * 1000; // so reports can tell throttling from model time
-        await sleep(Math.min(wait, maxWait) * 1000); continue;
+    for (const model of models) {
+      if (isCapped(model)) continue;
+      let dailyCap = false;
+      for (let attempt = 0; attempt < 8 && !dailyCap; attempt++) {
+        const r = await fetch(endpoint, {
+          method: 'POST', redirect: 'manual',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+          body: JSON.stringify(requestBody(model, messages)),
+        });
+        if (r.status >= 300 && r.status < 400) throw new Error(`models API redirect ${r.status} -> ${r.headers.get('location')}`);
+        if (r.status === 429) {
+          const wait = +(r.headers.get('retry-after') || 20);
+          last429 = `${model} retry-after ${wait}s: ${(await r.text()).replace(/\s+/g, ' ').slice(0, 220)}`;
+          if (wait > 600) { // a daily limit: waiting will not help, try the next model
+            capped.set(model, Date.now() + wait * 1000); fn.capEvents.push({ model, waitS: wait }); dailyCap = true; break;
+          }
+          fn.waits++; fn.waitedMs += Math.min(wait, maxWait) * 1000; // so reports can tell throttling from model time
+          await sleep(Math.min(wait, maxWait) * 1000); continue;
+        }
+        if (!r.ok) throw new Error(`models API ${r.status}: ${(await r.text()).slice(0, 200)}`);
+        const raw = await r.text();
+        let j;
+        try { j = JSON.parse(raw); } catch (e) { throw new Error(`models API ${r.status} ${r.headers.get('content-type')} not JSON: ${raw.slice(0, 200)}`); }
+        fn.model = model;
+        return (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '').trim();
       }
-      if (!r.ok) throw new Error(`models API ${r.status}: ${(await r.text()).slice(0, 200)}`);
-      const raw = await r.text();
-      let j;
-      try { j = JSON.parse(raw); } catch (e) { throw new Error(`models API ${r.status} ${r.headers.get('content-type')} not JSON: ${raw.slice(0, 200)}`); }
-      return (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '').trim();
+      if (!dailyCap) throw new Error('models API: rate limited (' + last429 + ')');
     }
-    throw new Error('models API: rate limited (' + last429 + ')');
+    const e = new Error('all models at their daily limit (' + (last429 || models.join(', ') + ' capped') + ')');
+    e.busy = true; throw e;
   };
+  fn.model = null; fn.capEvents = [];
   fn.waits = 0; fn.waitedMs = 0;
   return fn;
 }
@@ -132,4 +154,4 @@ async function answerTurn(c, messages, ask, opts = {}) {
   return { reply, first: retried ? first : undefined, ms, waitMs, waits, guardFirst: g1.problems, guardAfterRetry: retried ? g2.problems : undefined, fallback: retried && !g2.ok };
 }
 
-module.exports = { requestBody, pickModel, listModels, PREFERRED, BACKENDS, FALLBACK, systemPrompt, mockSuspect, apiSuspect, makeSuspect, answerTurn };
+module.exports = { requestBody, pickModel, modelChain, CHAIN, capped, isCapped, allCapped, listModels, PREFERRED, BACKENDS, FALLBACK, systemPrompt, mockSuspect, apiSuspect, makeSuspect, answerTurn };

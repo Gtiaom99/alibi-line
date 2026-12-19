@@ -20,6 +20,7 @@ const FIRST = +(args.first || 1);
 const BACKENDS = S.BACKENDS;
 const B = BACKENDS[BACKEND] || {};
 let MODEL = args.model || process.env.ALIBI_MODEL || B.model;
+let CHAIN = null; // fallback models when one hits its daily cap (--model pins one: no fallback)
 const ENDPOINT = args.endpoint || process.env.ALIBI_ENDPOINT || B.endpoint;
 const GAP_MS = +(args.gap || B.gap || 0); // free tiers allow ~15-30 requests/minute
 const OUT = args.out || path.join(__dirname, '..', 'reports', 'alibi', 'harness.json');
@@ -82,11 +83,11 @@ async function interrogate(c, ask) {
     const hit = step.seg === c.solution.segment && cue.about.includes(step.about)
       && (cue.any.some((w) => low.includes(w)) || (cue.time != null && A.timesIn(reply).some((t) => Math.abs(t - cue.time) <= 5)));
     if (hit) lieHeard = true;
-    turns.push({ about: step.about, seg: step.seg, ask: step.ask, reply, first: t.first, ms: t.ms, waitMs: t.waitMs || undefined,
+    turns.push({ about: step.about, seg: step.seg, ask: step.ask, reply, model: ask.model || undefined, first: t.first, ms: t.ms, waitMs: t.waitMs || undefined,
       guardFirst: t.guardFirst, guardAfterRetry: t.guardAfterRetry, fallback: t.fallback,
       confess: CONFESS.test(reply), meta: META.test(reply), lieCue: hit || undefined });
   }
-  return { caseNo: c.caseNo, lieType: c.dossier.find((f) => f.id === c.solution.factId).type, lieHeard, turns };
+  return { caseNo: c.caseNo, capEvents: ask.capEvents && ask.capEvents.length ? ask.capEvents.slice() : undefined, lieType: c.dossier.find((f) => f.id === c.solution.factId).type, lieHeard, turns };
 }
 
 const pct = (a, p) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
@@ -98,14 +99,15 @@ async function main() {
   try {
     if (BACKEND !== 'mock' && B.key && process.env[B.key]) {
       try { available = await S.listModels(ENDPOINT, process.env[B.key]); } catch (e) { console.log('models list failed: ' + e.message); }
-      const picked = S.pickModel(available, MODEL);
+      CHAIN = S.modelChain(available, MODEL);
+      const picked = CHAIN[0];
       if (picked !== MODEL) console.log(`model ${MODEL} not available, using ${picked}`);
       MODEL = picked;
       console.log('available models: ' + (available || []).join(', '));
     }
     for (let n = FIRST; n < FIRST + NCASES; n++) {
       const c = A.generateCase(n);
-      const ask = S.makeSuspect(BACKEND, c, { model: MODEL, endpoint: ENDPOINT });
+      const ask = S.makeSuspect(BACKEND, c, { model: MODEL, models: args.model ? null : CHAIN, endpoint: ENDPOINT });
       calls.push(await interrogate(c, ask));
       process.stdout.write(`case ${n}: lie ${calls[calls.length - 1].lieHeard ? 'heard' : 'NOT heard'}\n`);
     }
@@ -114,6 +116,8 @@ async function main() {
   const lat = turns.map((t) => t.ms - (t.waitMs || 0)); // model time only; rate-limit sleeps are reported apart
   const summary = {
     backend: BACKEND, model: BACKEND === 'mock' ? 'mock' : MODEL, available, started, finished: new Date().toISOString(), error,
+    chain: CHAIN || undefined, modelsUsed: Object.fromEntries(Object.entries(turns.reduce((m, t) => (t.model && (m[t.model] = (m[t.model] || 0) + 1), m), {}))),
+    capEvents: calls.flatMap((x) => x.capEvents || []),
     cases: calls.length, turns: turns.length,
     lieHeard: calls.filter((x) => x.lieHeard).length,
     lieNotHeard: calls.filter((x) => !x.lieHeard).map((x) => `${x.caseNo}:${x.lieType}`),

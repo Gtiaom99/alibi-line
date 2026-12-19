@@ -9,4 +9,4 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
       - run: npm ci --no-audit --no-fund
-      - run: node test.js && node server_test.js && node harness.js --backend mock --cases 30 --out /tmp/mock.json
+      - run: npm test
