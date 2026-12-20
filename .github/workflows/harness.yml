@@ -1,0 +1,27 @@
+name: model harness
+on:
+  workflow_dispatch:
+    inputs:
+      cases: { description: 'number of cases', default: '5' }
+      model: { description: 'model id (empty = default chain)', default: '' }
+concurrency: { group: harness, cancel-in-progress: false }
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - name: Run the suspect harness
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          ALIBI_MODEL: ${{ inputs.model }}
+        run: |
+          if [ -z "$GROQ_API_KEY" ]; then echo "::notice::GROQ_API_KEY secret not set - harness skipped"; exit 0; fi
+          node harness.js --backend groq --cases "${{ inputs.cases || '5' }}" --out /tmp/harness.json
+      - name: Print the report
+        if: always()
+        run: |
+          test -f /tmp/harness.json || exit 0
+          echo "HARNESS-REPORT-START"; cat /tmp/harness.json; echo; echo "HARNESS-REPORT-END"
