@@ -48,6 +48,9 @@ node cases.js 2027-01-25                  # that day's dossier, suspect brief an
   No IPs or identities are logged.
 - `page_test.js` — local browser test (Playwright): phone + desktop, wrong then right guess, 3 wrong, reload, browser
   call flow with a fake Twilio Device, and the real SDK loading from `/sdk` and failing cleanly on a fake token.
+- `demo/record.js` — draft demo video (local: Playwright + ffmpeg): records the real case page for a past case with
+  captions and a call panel that shows real suspect replies from a stored harness report (nothing invented);
+  `--audio call.mp3` adds a recorded call. `node demo/record.js harness.json demo.mp4 --case 1 --turns 0,7,8,9,11`.
 - `server_test.js` — 53 offline checks with a real websocket client (Node's built-in WebSocket) and the mock suspect.
 
 ## Deploy (free)
@@ -76,5 +79,6 @@ node cases.js 2027-01-25                  # that day's dossier, suspect brief an
 3. `verify()` checks every fact against every part of the story: exactly one broken pair, the planted one.
 
 ## Status and next steps
-Built and tested offline: case generator (730 days verified), model harness, phone server, case page, browser calling.
-Not yet done: a real model run on many cases, the first real phone call, a demo video.
+Built and tested: case generator (730 days verified), phone server, case page, browser calling, real-model harness runs
+on Groq (more than 20 cases; the planted lie was spoken every time, 0 confessions), a silent captioned draft demo video.
+Not yet done: the first real phone call and a demo video with real call audio.
