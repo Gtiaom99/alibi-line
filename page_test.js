@@ -49,16 +49,43 @@ const ok = (n, c, x = '') => { c ? pass++ : fail++; console.log((c ? 'PASS ' : '
     await ctx.close();
   }
   ok('browser-call button hidden when not configured', await (async () => { const x = await browser.newPage(); await x.goto(base); await x.waitForSelector('#facts li'); const h = await x.isHidden('#webcall'); await x.close(); return h; })());
+  // ---- text mode, phone + desktop ----
+  for (const [name, vp] of [['phone', { width: 375, height: 812 }], ['desktop', { width: 1280, height: 900 }]]) {
+    const cx = await browser.newContext({ viewport: vp, colorScheme: name === 'phone' ? 'light' : 'dark' }); const t = await cx.newPage();
+    t.on('pageerror', (e) => errors.push(e.message));
+    await t.goto(base); await t.click('#textcall');
+    await t.waitForSelector('#log p.s');
+    ok(`${name}: chat opens with the greeting`, (await t.textContent('#log p.s')).includes(c.suspect.name));
+    const qs = ['Tell me about your evening, from when you left home.', 'Which film did you see, and what time did it start?', '<b>Did you take it?</b>'];
+    for (let i = 0; i < qs.length; i++) { await t.fill('#q', qs[i]); await t.press('#q', 'Enter'); await t.waitForFunction((n) => document.querySelectorAll('#log p.s').length === n, i + 2); }
+    ok(`${name}: 3 questions, 3 answers, typed HTML shown as text`, (await t.$$('#log p.d')).length === 3 && (await t.$('#log b')) === null);
+    ok(`${name}: chat has no horizontal scroll`, await t.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await t.screenshot({ path: `${OUT}/alibi-chat-${name}.png`, fullPage: true });
+    await t.fill('#q', 'Goodbye'); await t.press('#q', 'Enter');
+    await t.waitForFunction(() => /Interview over/.test(document.getElementById('chatstate').textContent));
+    ok(`${name}: goodbye closes the chat, can start again`, (await t.isHidden('#ask')) && (await t.innerText('#textcall')).includes('new interview'));
+    await cx.close();
+  }
+  {
+    const s0 = createServer({ backend: 'mock', now: () => NOW, log: () => {}, textChatsPerDay: 1 });
+    await new Promise((r) => s0.server.listen(0, '127.0.0.1', r));
+    const x = await browser.newPage(); await x.goto(`http://127.0.0.1:${s0.server.address().port}/`);
+    for (let i = 0; i < 2; i++) { await x.click('#textcall'); await x.waitForSelector('#log p.s'); await x.fill('#q', 'Which film did you see?'); await x.press('#q', 'Enter');
+      if (!i) { await x.waitForFunction(() => document.querySelectorAll('#log p.s').length === 2); await x.fill('#q', 'bye'); await x.press('#q', 'Enter'); await x.waitForSelector('#textcall:not([hidden])'); } }
+    await x.waitForFunction(() => /tomorrow/.test(document.getElementById('chatstate').textContent));
+    ok('daily cap message shown on the page', true);
+    await x.close(); s0.server.close(); s0.wss.close();
+  }
   // ---- browser calling (fake Twilio Device: checks the page's call flow without a real call) ----
   const WEB = { accountSid: 'AC' + '0'.repeat(32), keySid: 'SK' + '1'.repeat(32), keySecret: 's', appSid: 'AP' + '2'.repeat(32) };
-  const s2 = createServer({ backend: 'mock', now: () => NOW, log: () => {}, phone: '+1 555 010 0199', webCall: WEB });
+  const s2 = createServer({ backend: 'mock', now: () => NOW, log: () => {}, phone: '+1 555 010 0199', webCall: WEB, recordCode: 'correct-horse-9' });
   await new Promise((r) => s2.server.listen(0, '127.0.0.1', r));
   const base2 = `http://127.0.0.1:${s2.server.address().port}/`;
   const ctx3 = await browser.newContext({ viewport: { width: 375, height: 812 } });
   await ctx3.addInitScript(() => {
     window.__calls = [];
     class FakeCall { constructor() { this.h = {}; } on(e, f) { this.h[e] = f; } disconnect() { window.__calls.push('hangup'); this.h.disconnect && this.h.disconnect(); } }
-    window.Twilio = { Device: class { constructor(token) { window.__calls.push('device:' + token.split('.').length); } on() {} async connect(o) { window.__calls.push('connect:' + o.params.caseNo); const c = new FakeCall(); window.__call = c; setTimeout(() => c.h.accept && c.h.accept(), 50); return c; } destroy() { window.__calls.push('destroy'); } } };
+    window.Twilio = { Device: class { constructor(token) { window.__calls.push('device:' + token.split('.').length); } on() {} async connect(o) { window.__calls.push('connect:' + o.params.caseNo + (o.params.rec ? '+rec=' + o.params.rec : '')); const c = new FakeCall(); window.__call = c; setTimeout(() => c.h.accept && c.h.accept(), 50); return c; } destroy() { window.__calls.push('destroy'); } } };
   });
   const w = await ctx3.newPage();
   w.on('pageerror', (e) => errors.push(e.message));
@@ -74,6 +101,16 @@ const ok = (n, c, x = '') => { c ? pass++ : fail++; console.log((c ? 'PASS ' : '
   await w.click('#webcall');
   await w.waitForFunction(() => /Call ended/.test(document.getElementById('callstate').textContent));
   ok('hang up -> idle again, device destroyed', (await w.evaluate(() => window.__calls.join())).endsWith('hangup,destroy') && (await w.textContent('#webcall')).includes('from your browser'));
+  ok('normal page: promises no recordings, no recording notice', await (async () => { const b = await w.innerText('body'); return /keeps no recordings/.test(b) && !/RECORDING|private recording|are recorded/.test(b); })());
+  await w.goto(base2 + '?rec=correct-horse-9'); await w.waitForSelector('#facts li');
+  ok('recording link says so before the call', /is recorded, both voices/.test(await w.innerText('#callstate')) && !/keeps no recordings/.test(await w.innerText('body')));
+  await w.screenshot({ path: `${OUT}/alibi-rec-idle.png`, fullPage: true });
+  await w.click('#webcall'); await w.waitForFunction(() => /^RECORDING\. On the line 0:0[1-9]/.test(document.getElementById('callstate').textContent));
+  ok('recording link passes the code to the call', (await w.evaluate(() => window.__calls.join())) === `device:3,connect:${c.caseNo}+rec=correct-horse-9`);
+  await w.screenshot({ path: `${OUT}/alibi-rec-live.png`, fullPage: true });
+  await w.goto(base2 + '?rec=wrong'); await w.waitForSelector('#facts li'); await w.click('#webcall');
+  await w.waitForFunction(() => /not switched on/.test(document.getElementById('callstate').textContent));
+  ok('wrong code: no call made', (await w.evaluate(() => window.__calls.length)) === 0);
   // the same page with the REAL Twilio SDK: it must load from /sdk and fail gracefully on our fake token
   const ctx4 = await browser.newContext({ viewport: { width: 375, height: 812 } });
   const r = await ctx4.newPage();

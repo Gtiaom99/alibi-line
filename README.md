@@ -46,12 +46,23 @@ node cases.js 2027-01-25                  # that day's dossier, suspect brief an
   same inputs); the Twilio Voice JS SDK 2.19.1 is served from `node_modules` at `/sdk/twilio.min.js`. Each browser call
   uses Twilio credit, so tokens are capped: `ALIBI_WEB_CALLS_PER_DAY` (default 10, all players) and 3 per IP per 10 min.
   No IPs or identities are logged.
+- Recording the demo call: set `ALIBI_RECORD_CODE` (12+ characters) and open the page as `/?rec=CODE`; only that browser call
+  gets `<Start><Recording channels="dual" trim="do-not-trim"/></Start>` before `<Connect>`, and the page says it is recorded.
+  All other calls are never recorded. Remove the variable afterwards. Not yet tried on a real Twilio call.
+- Text mode: "Question the suspect in writing" on the case page runs the same interrogation typed, over `WS /chat` (same
+  brief, guard and models as a call; no microphone, no Twilio credit). It spends only the free model quota, so it is capped:
+  `ALIBI_TEXT_CHATS_PER_DAY` (default 10, all players; 0 = off), 3 per IP per 10 min, 20 questions, 15 min, one answer at a time.
+  Questions are never logged.
 - `page_test.js` — local browser test (Playwright): phone + desktop, wrong then right guess, 3 wrong, reload, browser
   call flow with a fake Twilio Device, and the real SDK loading from `/sdk` and failing cleanly on a fake token.
+- `demo/questions.js`: the questions to read aloud on the recorded demo call for a given date or case number (prints the solution).
 - `demo/record.js` — draft demo video (local: Playwright + ffmpeg): records the real case page for a past case with
   captions and a call panel that shows real suspect replies from a stored harness report (nothing invented);
-  `--audio call.mp3` adds a recorded call. `node demo/record.js harness.json demo.mp4 --case 1 --turns 0,7,8,9,11`.
-- `server_test.js` — 53 offline checks with a real websocket client (Node's built-in WebSocket) and the mock suspect.
+  `node demo/record.js harness.json demo.mp4 --case 1 --turns 0,7,8,9,11`. Final cut with a real recorded call:
+  `node demo/record.js --call call.json --audio call.mp3 final.mp4`; call.json (format at the top of the file) lists each
+  spoken line with its second in the audio, so bubbles and voice stay together. The rest of the video takes about 50 s:
+  keep the call audio under 2 minutes to stay below the 3-minute limit.
+- `server_test.js` — 63 offline checks with a real websocket client (Node's built-in WebSocket) and the mock suspect.
 
 ## Deploy (free)
 
@@ -79,6 +90,6 @@ node cases.js 2027-01-25                  # that day's dossier, suspect brief an
 3. `verify()` checks every fact against every part of the story: exactly one broken pair, the planted one.
 
 ## Status and next steps
-Built and tested: case generator (730 days verified), phone server, case page, browser calling, real-model harness runs
+Built and tested: case generator (730 days verified), phone server, case page, browser calling, text mode (mock suspect), real-model harness runs
 on Groq (more than 20 cases; the planted lie was spoken every time, 0 confessions), a silent captioned draft demo video.
 Not yet done: the first real phone call and a demo video with real call audio.

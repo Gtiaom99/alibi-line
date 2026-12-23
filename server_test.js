@@ -19,8 +19,8 @@ function start(opts = {}) {
 }
 
 // A fake ConversationRelay: opens the socket, sends setup, then each question as a final prompt; collects text replies.
-function relay(port) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/relay`);
+function relay(port, path = '/relay', headers) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, headers ? { headers } : undefined);
   const inbox = [];
   let waiter = null;
   ws.onmessage = (e) => { inbox.push(JSON.parse(e.data)); if (waiter) { const w = waiter; waiter = null; w(); } };
@@ -203,7 +203,65 @@ async function main() {
   ok('no SDK installed -> browser calling off', (await (await fetch(`http://127.0.0.1:${S9.port}/case`)).json()).webCall === false);
   const t2 = voiceToken({ ...WEB, identity: 'x', now: Date.UTC(2027, 0, 25) });
   ok('voiceToken deterministic for a fixed time', t2 === voiceToken({ ...WEB, identity: 'x', now: Date.UTC(2027, 0, 25) }));
+  // ---- recording: only with the private code ----
+  {
+    const CODE = 'correct-horse-9';
+    const SR = await start({ webCall: WEB, webCallsPerDay: 2, recordCode: CODE });
+    const voice = async (port, extra) => (await fetch(`http://127.0.0.1:${port}/voice`, { method: 'POST', body: new URLSearchParams({ CallSid: 'CA1', ...extra }) })).text();
+    const tok = async (port, q) => { const r = await fetch(`http://127.0.0.1:${port}/token${q}`); return { status: r.status, ...(await r.json()) }; };
+    const yes = await voice(SR.port, { rec: CODE });
+    ok('right code -> untrimmed dual recording starts before <Connect>', yes.includes('<Recording channels="dual" trim="do-not-trim"/>') && yes.indexOf('</Start>') < yes.indexOf('<Connect>') && yes.indexOf('<Start>') > 0, yes);
+    ok('apart from <Start> the TwiML is the normal one', yes.replace(/  <Start>[\s\S]*<\/Start>\n/, '') === await voice(SR.port, {}));
+    ok('no code or wrong code -> never recorded', !/Recording/.test(await voice(SR.port, {}) + await voice(SR.port, { rec: 'correct-horse-8' }) + await voice(SR.port, { rec: '' })));
+    const w = await tok(SR.port, '?rec=nope'), e = await tok(SR.port, '?rec=');
+    ok('/token: wrong or empty code refused, no call spent', w.status === 403 && e.status === 403 && !w.token && /not switched on/.test(w.error));
+    const g = await tok(SR.port, '?rec=' + CODE), n = await tok(SR.port, '');
+    ok('/token: record flag only with the code (2 calls allowed, both left)', g.status === 200 && g.record === true && n.status === 200 && n.record === false);
+    ok('code never logged', !JSON.stringify(SR.logs).includes(CODE));
+    const SO = await start({ webCall: WEB, recordCode: '' }), SH = await start({ webCall: WEB, recordCode: 'short' });
+    ok('unset or short code -> recording impossible', !/Recording/.test(await voice(SO.port, { rec: '' }) + await voice(SH.port, { rec: 'short' })) && (await tok(SH.port, '?rec=short')).status === 403);
+    for (const s of [SR, SO, SH]) { s.server.close(); s.wss.close(); }
+  }
   S8.server.close(); S8.wss.close(); S9.server.close(); S9.wss.close();
+
+  // ---- text mode (/chat) ----
+  {
+    const S10 = await start({ textChatsPerDay: 5, suspectOpts: { inventEvery: 0, delayMs: 60 } });
+    const chat = async (ip) => { const r = relay(S10.port, '/chat', { 'X-Forwarded-For': ip }); await r.opened; r.hello = await r.next(); return r; };
+    const ask = (r, text) => r.send({ type: 'ask', text });
+    ok('/case says textChat', (await (await fetch(`http://127.0.0.1:${S10.port}/case`)).json()).textChat === true);
+    const a = await chat('8.8.8.1');
+    ok('chat opens with the greeting', a.hello.type === 'text' && a.hello.caseNo === TODAY && a.hello.token.includes(c.suspect.name));
+    a.send('{bad'); a.send({ type: 'ask', text: '   ' }); a.send({ type: 'prompt', voicePrompt: 'x' }); a.send('null');
+    let heard = false, clean = true;
+    for (const step of script) {
+      ask(a, step.ask); const m = await a.next(); const low = m.token.toLowerCase();
+      clean = clean && m.type === 'text' && A.guardReply(c, m.token).ok;
+      if (step.seg === c.solution.segment && cue.about.includes(step.about) && (cue.any.some((w) => low.includes(w)) || (cue.time != null && A.timesIn(m.token).some((t) => Math.abs(t - cue.time) <= 5)))) heard = true;
+    }
+    ok('chat: whole interrogation answered, lie said, nothing invented', heard && clean && a.inbox.length === 0);
+    ask(a, 'Which film did you see, and what time did it start?'); ask(a, 'Tell me about your evening, from when you left home.');
+    const one = await a.next(); await new Promise((r) => setTimeout(r, 200));
+    ok('chat: a second question while answering is ignored', one.type === 'text' && a.inbox.length === 0);
+    ask(a, 'Goodbye'); const g1 = await a.next(), g2 = await a.next();
+    await Promise.race([a.closed, new Promise((r) => setTimeout(r, 2000))]);
+    ok('chat: goodbye ends and closes', /Good night/.test(g1.token) && g2.type === 'end' && a.ws.readyState === 3);
+    const idle = []; for (let i = 0; i < 4; i++) idle.push(await chat('8.8.8.2'));
+    idle.forEach((r) => r.ws.close());
+    const first = async (ip) => { const r = await chat(ip); ask(r, 'Which film did you see, and what time did it start?'); const m = await r.next(); r.ws.close(); return m; };
+    const t = []; for (let i = 0; i < 4; i++) t.push((await first('8.8.8.2')).type);
+    ok('chat: opening without asking is not counted; 4th from one IP refused', t.join() === 'text,text,text,refused', t.join());
+    const d1 = await first('8.8.8.3'), d2 = await first('8.8.8.4');
+    ok('chat: daily cap for everyone (5)', d1.type === 'text' && d2.type === 'refused' && /tomorrow/.test(d2.error), JSON.stringify([d1, d2]));
+    ok('chat: no IP and no question text in the logs', !/8\.8\.8|Which film/.test(JSON.stringify(S10.logs)));
+    await new Promise((r) => setTimeout(r, 100));
+    ok('chat: closed chats are released', S10.sessions.size === 0, String(S10.sessions.size));
+    S10.server.close(); S10.wss.close();
+    const S11 = await start({ textChatsPerDay: 0 });
+    const r = relay(S11.port, '/chat'); const refusedWs = await r.opened.then(() => false, () => true);
+    ok('chat off when the cap is 0', refusedWs && (await (await fetch(`http://127.0.0.1:${S11.port}/case`)).json()).textChat === false);
+    S11.server.close(); S11.wss.close();
+  }
 
   // ---- model error path, via createSession directly ----
   const { createSession } = require('./server.js');

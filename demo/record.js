@@ -1,8 +1,12 @@
-// Draft demo video for the hackathon entry: records the real case page (local server, mock backend) with captions and
+// Demo video for the hackathon entry: records the real case page (local server, mock backend) with captions and
 // a call panel that shows REAL suspect replies from a stored model-harness report (no invented lines).
 // Local only (needs Playwright + Chromium + ffmpeg):
-//   node alibi/demo/record.js <harness.json> <out.mp4> [--case 1] [--turns 0,7,8,9,11] [--audio call.mp3]
-// --audio muxes a recorded call (e.g. a Twilio call recording) under the video once a real call exists.
+//   node alibi/demo/record.js <harness.json> <out.mp4> [--case 1] [--turns 0,7,8,9,11]      silent draft
+//   node alibi/demo/record.js --call call.json --audio call.mp3 <out.mp4>                    final cut, real recorded call
+// call.json (written by hand from the recording; `at` = second in the audio file where the line starts):
+//   { "caseNo": 3, "date": "2027-01-08", "turns": [ { "who": "suspect", "at": 0.4, "text": "Hello? ..." },
+//     { "who": "detective", "at": 9.1, "text": "..." }, { "who": "suspect", "at": 12, "text": "...", "lie": "exact words of the lie" } ] }
+// The audio starts when the call starts on screen, the bubbles follow `at`, and the accusation comes after the audio ends.
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -14,18 +18,33 @@ const { createServer } = require('../server.js');
 
 const argv = process.argv.slice(2);
 const flag = (k, d) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
-const [reportPath, outPath] = argv.filter((a, i) => !a.startsWith('--') && !(argv[i - 1] || '').startsWith('--'));
-if (!reportPath || !outPath) { console.error('usage: node record.js <harness.json> <out.mp4> [--case N] [--turns i,j] [--audio f]'); process.exit(2); }
-const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
-const caseNo = +flag('--case', 1);
-const call = report.calls.find((c) => c.caseNo === caseNo);
+const files = argv.filter((a, i) => !a.startsWith('--') && !(argv[i - 1] || '').startsWith('--'));
+const callPath = flag('--call', null), audio = flag('--audio', null);
+const outPath = files[callPath ? 0 : 1];
+if (!outPath || !callPath !== !audio) { // audio without line times cannot be matched to the picture
+  console.error('usage: node record.js <harness.json> <out.mp4> [--case N] [--turns i,j]\n       node record.js --call call.json --audio call.mp3 <out.mp4>'); process.exit(2);
+}
+const probe = (f) => +execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f]).toString();
+const real = callPath ? JSON.parse(fs.readFileSync(callPath, 'utf8')) : null;
+const audioS = audio ? probe(audio) : 0;
+const report = real ? null : JSON.parse(fs.readFileSync(files[0], 'utf8'));
+const caseNo = real ? real.caseNo : +flag('--case', 1);
+const call = real || report.calls.find((c) => c.caseNo === caseNo);
 if (!call) throw new Error('case ' + caseNo + ' not in report');
 const picks = flag('--turns', '0,7,8,9,11').split(',').map(Number);
-const turns = picks.map((i) => call.turns[i]).filter(Boolean);
+const turns = real ? [] : picks.map((i) => call.turns[i]).filter(Boolean);
+if (real) {
+  if (!Number.isInteger(caseNo) || caseNo < 1 || !real.date || !real.turns.length) throw new Error('call.json needs caseNo, date and turns');
+  real.turns.forEach((t, i) => {
+    if (!['suspect', 'detective'].includes(t.who) || !t.text) throw new Error(`turn ${i}: needs who (suspect|detective) and text`);
+    if (!(t.at >= 0 && t.at < audioS) || (i && t.at <= real.turns[i - 1].at)) throw new Error(`turn ${i}: 'at' must rise and stay inside the audio (${audioS.toFixed(1)} s)`);
+    if (t.lie && !t.text.includes(t.lie)) throw new Error(`turn ${i}: 'lie' is not in 'text'`);
+  });
+}
 const c = A.generateCase(caseNo);
 const W = 1280, H = 720;
 const readMs = (s) => Math.min(11000, Math.max(2600, Math.round(s.length / 16 * 1000))); // ~16 chars/s like subtitles, max 11 s
-const runDate = (report.summary.started || '').slice(0, 10);
+const runDate = real ? real.date : (report.summary.started || '').slice(0, 10);
 
 (async () => {
   const s = createServer({ backend: 'mock', now: () => new Date('2027-01-25T20:00:00Z'), log: () => {}, phone: '+1 555 010 0199' });
@@ -66,6 +85,7 @@ const runDate = (report.summary.started || '').slice(0, 10);
   const card = (html) => p.evaluate((h) => { const d = document.getElementById('demo-card'); d.innerHTML = h; d.style.opacity = h ? 1 : 0; d.style.pointerEvents = h ? 'auto' : 'none'; }, html);
   const wait = (ms) => p.waitForTimeout(ms);
   const shown = [];
+  let callAt = 0;
 
   // 1. title
   await card('<h1>Alibi Line</h1><p>A daily phone interrogation.</p><p>Call the suspect. Find the one lie in their story. Name the fact that proves it.</p><p class="m">Same case for everyone, every day. Built by Claude (AI) for the Twilio Voice AI hackathon.</p>');
@@ -80,7 +100,26 @@ const runDate = (report.summary.started || '').slice(0, 10);
   await cap('You phone the suspect, or call from the browser. An AI plays them live on a Twilio voice call.'); await wait(5000);
   await p.evaluate(() => { document.getElementById('call').style.outline = ''; });
   await p.evaluate(() => { document.getElementById('demo-head').textContent = 'On the line: suspect'; });
-  await cap(`Real replies from a test call (${call.turns[0].model || report.summary.model}, ${runDate}), exactly as the game speaks them.`);
+  if (real) {
+    await cap(`A real call to the suspect, recorded on ${runDate}.`);
+    callAt = Date.now();
+    for (const t of real.turns) {
+      await wait(Math.max(0, callAt + t.at * 1000 - Date.now()));
+      await p.evaluate((t) => {
+        const d = document.createElement('div'); d.className = t.who === 'suspect' ? 'b s' : 'b d';
+        const who = document.createElement('small'); who.textContent = t.who === 'suspect' ? 'Suspect' : 'Detective (caller)'; d.appendChild(who);
+        const i = t.lie ? t.text.indexOf(t.lie) : -1;
+        if (i < 0) d.appendChild(document.createTextNode(t.text));
+        else { const m = document.createElement('mark'); m.textContent = t.lie; d.append(t.text.slice(0, i), m, t.text.slice(i + t.lie.length)); }
+        const panel = document.getElementById('demo-panel'); panel.appendChild(d);
+        const top = panel.getBoundingClientRect().top;
+        while (panel.children.length > 1 && panel.children[0].getBoundingClientRect().top < top) panel.children[0].remove();
+      }, t);
+      shown.push({ ...t, shownAt: (Date.now() - callAt) / 1000 });
+      if (t.lie) await cap(`There it is: \u201c${t.lie}\u201d.`);
+    }
+    await wait(Math.max(0, callAt + audioS * 1000 - Date.now()));
+  } else await cap(`Real replies from a test call (${call.turns[0].model || report.summary.model}, ${runDate}), exactly as the game speaks them.`);
   for (const t of turns) {
     await p.evaluate((q) => { const d = document.createElement('div'); d.className = 'b d'; d.innerHTML = '<small>Detective (you)</small>'; d.appendChild(document.createTextNode(q)); const panel = document.getElementById('demo-panel'); panel.appendChild(d); const top = panel.getBoundingClientRect().top;
       while (panel.children.length > 1 && panel.children[0].getBoundingClientRect().top < top) panel.children[0].remove(); }, t.ask);
@@ -115,21 +154,25 @@ const runDate = (report.summary.started || '').slice(0, 10);
   // 5. honest end card
   await card(`<h1>Alibi Line</h1><p>One new case every day. Seeded, so everyone gets the same suspect and the same lie.</p>
     <p class="m">Voice: Twilio ConversationRelay \u00b7 Suspect: open models on Groq, with a safety check that blocks invented times and places.</p>
-    <p class="m">This draft shows real model replies from an automated test call; the voice audio is not in this draft.</p>
+    <p class="m">${real ? `The call in this video is a real one, recorded on ${runDate}.` : 'This draft shows real model replies from an automated test call; the voice audio is not in this draft.'}</p>
     <p class="m">Built by Claude (AI) \u00b7 open source: github.com/Gtiaom99/alibi-line</p>`);
   await wait(7000);
 
   const vid = p.video();
+  const closedAt = Date.now();
   await ctx.close();
   const webm = await vid.path();
   await browser.close();
   s.server.close();
-  const audio = flag('--audio', null);
   const ff = ['-y', '-loglevel', 'error', '-i', webm];
-  if (audio) ff.push('-i', audio, '-map', '0:v', '-map', '1:a', '-c:a', 'aac', '-b:a', '128k', '-shortest');
+  const videoS = probe(webm);
+  const offsetS = videoS - (closedAt - callAt) / 1000; // where the call starts in the picture, counted back from the end
+  // Twilio's dual recording has one voice per ear: mix both to the centre
+  if (audio) ff.push('-i', audio, '-map', '0:v', '-map', '1:a', '-af', `aformat=channel_layouts=mono,adelay=${Math.round(offsetS * 1000)}:all=1,apad`, '-t', String(videoS), '-c:a', 'aac', '-b:a', '128k');
   ff.push('-c:v', 'libx264', '-preset', 'medium', '-crf', '24', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath);
   execFileSync('ffmpeg', ff);
-  const meta = { out: outPath, caseNo, turnsShown: shown.map((t) => ({ ask: t.ask, reply: t.reply, model: t.model, ms: t.ms })), pageErrors: errors,
+  if (videoS >= 180) console.error(`WARNING: ${videoS.toFixed(0)} s, the hackathon wants less than 3 minutes: cut the call audio (and call.json) shorter`);
+  const meta = { out: outPath, caseNo, seconds: +videoS.toFixed(1), callStartsAt: audio ? +offsetS.toFixed(2) : undefined, turnsShown: shown, pageErrors: errors,
     bytes: fs.statSync(outPath).size };
   console.log(JSON.stringify(meta, null, 1));
   if (errors.length) process.exit(1);

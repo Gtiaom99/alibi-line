@@ -2,6 +2,7 @@
 //
 //   POST /voice      Twilio "A call comes in" webhook -> TwiML that connects the call to our websocket
 //   WS   /relay      ConversationRelay session: Twilio does speech-to-text and text-to-speech, we send the suspect's lines
+//   WS   /chat       the same interrogation typed on the case page (no microphone, no Twilio credit), capped, see below
 //   GET  /           the case page (public/index.html): dossier, number to call, 'name the lie' form, share text
 //   GET  /case       today's public dossier (JSON, no answer; ?n= for a past case) + ALIBI_PHONE
 //   POST /guess      {caseNo, factId, reveal} -> {correct} (+ the solution when correct or reveal)
@@ -16,6 +17,11 @@
 // Browser calling (so players and judges outside the US can call without a phone bill): TWILIO_ACCOUNT_SID, TWILIO_API_KEY_SID,
 // TWILIO_API_KEY_SECRET, TWILIO_TWIML_APP_SID (TwiML App whose Voice URL is https://HOST/voice). Every browser call costs
 // Twilio credit, so tokens are capped: ALIBI_WEB_CALLS_PER_DAY (default 10, all players) and 3 per IP per 10 minutes.
+// Text mode (/chat) spends only the free model quota (~300 requests/day over all models), so it is capped too:
+// ALIBI_TEXT_CHATS_PER_DAY (default 10, all players; 0 = off), 3 per IP per 10 minutes, 20 questions, 15 minutes, one answer
+// at a time. A chat counts when its first question is asked. Questions are not stored or logged.
+// Recording (demo video only): off unless ALIBI_RECORD_CODE (12+ characters) is set. Then only a browser call from the page
+// opened as /?rec=CODE is recorded by Twilio (both sides); every other call is never recorded. Remove the variable after use.
 // Privacy: caller phone numbers are never stored or logged.
 //
 // ConversationRelay message names used here (from Twilio's docs as Claude knows them; twilio.com was not reachable from
@@ -31,6 +37,8 @@ const S = require('./suspect.js');
 
 const MAX_QUESTIONS = +(process.env.ALIBI_MAX_QUESTIONS || 20);
 const MAX_CALL_S = +(process.env.ALIBI_MAX_CALL_S || 360);
+const MAX_CHAT_S = 900; // typing is slower than talking
+const MAX_QUESTION_CHARS = 300;
 const GOODBYE = /\b(good ?bye|bye|hang(ing)? up|that'?s all|no more questions|we'?re done)\b/i;
 const fs = require('fs');
 const path = require('path');
@@ -75,8 +83,16 @@ function greeting(c) {
   return `Hello? This is ${c.suspect.name}. You're the detective calling about case ${c.caseNo}? Go on, ask me anything. I have nothing to hide.`;
 }
 
-function twiml(host, c) {
-  return '<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Connect>\n' +
+// <Start><Recording> must come before <Connect>. trim: Twilio's default cuts silence, which would shift the video captions.
+const RECORDING = '  <Start>\n    <Recording channels="dual" trim="do-not-trim"/>\n  </Start>\n';
+function recordCodeOk(code, given) {
+  if (!code || String(code).length < 12 || !given) return false;
+  const h = (x) => crypto.createHash('sha256').update(String(x)).digest();
+  return crypto.timingSafeEqual(h(code), h(given));
+}
+
+function twiml(host, c, record = false) {
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n' + (record ? RECORDING : '') + '  <Connect>\n' +
     `    <ConversationRelay url="wss://${xml(host)}/relay" welcomeGreeting="${xml(greeting(c))}" language="en-US">\n` +
     `      <Parameter name="caseNo" value="${c.caseNo}"/>\n` +
     '    </ConversationRelay>\n  </Connect>\n</Response>\n';
@@ -98,7 +114,7 @@ function signatureOk(authToken, url, params, given) {
 const BUSY_LINE = "Sorry, detective, all our lines are busy right now. Call back later today. Goodbye.";
 // true when every model the suspect can use is at its daily cap (shared map in suspect.js)
 const linesBusy = (suspectOpts) => S.allCapped(suspectOpts.models || (suspectOpts.model ? [suspectOpts.model] : []));
-function createSession({ backend, caseNo, send, log = () => {}, suspectOpts = {} }) {
+function createSession({ backend, caseNo, send, log = () => {}, suspectOpts = {}, maxS = MAX_CALL_S }) {
   const c = A.generateCase(caseNo);
   const ask = S.makeSuspect(backend, c, suspectOpts);
   const messages = [{ role: 'system', content: S.systemPrompt(c) }, { role: 'assistant', content: greeting(c) }];
@@ -120,7 +136,7 @@ function createSession({ backend, caseNo, send, log = () => {}, suspectOpts = {}
     text = String(text || '').trim();
     if (!text) return;
     if (GOODBYE.test(text) && text.split(/\s+/).length <= 8) return end('goodbye', 'Fine. Are we done? Good night, detective.');
-    if (questions >= MAX_QUESTIONS || (Date.now() - started) / 1000 > MAX_CALL_S) {
+    if (questions >= MAX_QUESTIONS || (Date.now() - started) / 1000 > maxS) {
       return end('limit', "That's enough, detective. I've told you everything. Call my lawyer if you want more. Goodbye.");
     }
     questions++; stats.questions = questions;
@@ -193,7 +209,10 @@ function createServer(opts = {}) {
       .catch((e) => log({ event: 'models-list-failed', error: String(e.message || e).slice(0, 120) }));
   }
   const web = opts.webCall !== undefined ? opts.webCall : webCallConfig(process.env);
+  const recordCode = opts.recordCode !== undefined ? opts.recordCode : process.env.ALIBI_RECORD_CODE;
   const limiter = makeLimiter({ perDay: +(opts.webCallsPerDay || process.env.ALIBI_WEB_CALLS_PER_DAY || 10) });
+  const chatsPerDay = +(opts.textChatsPerDay ?? process.env.ALIBI_TEXT_CHATS_PER_DAY ?? 10);
+  const chatLimiter = makeLimiter({ perDay: chatsPerDay });
   const sdkFile = path.join(__dirname, 'node_modules', '@twilio', 'voice-sdk', 'dist', 'twilio.min.js'); // not in the package's "exports"
   const sdkPath = opts.sdkPath !== undefined ? opts.sdkPath : (fs.existsSync(sdkFile) ? sdkFile : null);
 
@@ -218,7 +237,7 @@ function createServer(opts = {}) {
         const n = url.searchParams.has('n') ? Math.min(+url.searchParams.get('n') || 1, todayCaseNo(now())) : todayCaseNo(now()); // no future cases
         res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'max-age=300' });
         return res.end(JSON.stringify({ ...A.publicDossier(A.generateCase(Math.max(1, n))), today: todayCaseNo(now()), phone: opts.phone || process.env.ALIBI_PHONE || null,
-          webCall: !!(web && sdkPath) }));
+          webCall: !!(web && sdkPath), textChat: chatsPerDay > 0 }));
       }
       if (req.method === 'GET' && url.pathname === '/sdk/twilio.min.js' && sdkPath) {
         res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'max-age=86400' });
@@ -228,13 +247,15 @@ function createServer(opts = {}) {
         const json = (code, o) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end(JSON.stringify(o)); };
         if (!web || !sdkPath) return json(404, { error: 'browser calling is off' });
         if (backend !== 'mock' && linesBusy(suspectOpts)) { log({ event: 'token-refused', why: 'busy' }); return json(503, { error: 'All lines are busy right now. Try again later today.' }); }
+        const rec = url.searchParams.get('rec'); // checked before the call, so nobody talks for minutes without a recording
+        if (rec !== null && !recordCodeOk(recordCode, rec)) { log({ event: 'token-refused', why: 'record-code' }); return json(403, { error: 'Recording is not switched on for this link, so no call was made.' }); }
         const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
         const t = now().getTime();
         const why = limiter.take(ip, t);
         if (why) { log({ event: 'token-refused', why }); return json(429, { error: why === 'daily' ? 'The suspect has taken enough calls from the browser today. Try again tomorrow.' : 'Too many calls in a row. Wait a few minutes.' }); }
         const identity = 'detective-' + crypto.randomBytes(4).toString('hex');
         log({ event: 'token', left: limiter.left(t) });
-        return json(200, { token: voiceToken({ ...web, identity, now: t }), identity, caseNo: todayCaseNo(now()) });
+        return json(200, { token: voiceToken({ ...web, identity, now: t }), identity, caseNo: todayCaseNo(now()), record: rec !== null });
       }
       if (req.method === 'POST' && url.pathname === '/voice') {
         const body = await readBody(req);
@@ -249,7 +270,9 @@ function createServer(opts = {}) {
           log({ event: 'voice-busy' });
           return res.end(`<?xml version="1.0" encoding="UTF-8"?><Response><Say>${BUSY_LINE}</Say><Hangup/></Response>`);
         }
-        return res.end(twiml(host, A.generateCase(todayCaseNo(now()))));
+        const record = recordCodeOk(recordCode, params.rec);
+        if (record) log({ event: 'recording' });
+        return res.end(twiml(host, A.generateCase(todayCaseNo(now())), record));
       }
       res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('not found');
     } catch (e) {
@@ -261,8 +284,10 @@ function createServer(opts = {}) {
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   server.on('upgrade', (req, socket, head) => {
-    if (new URL(req.url, 'http://x').pathname !== '/relay') { socket.destroy(); return; }
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    const p = new URL(req.url, 'http://x').pathname;
+    if (p === '/relay') return wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    if (p === '/chat' && chatsPerDay > 0) return wss.handleUpgrade(req, socket, head, (ws) => onChat(ws, req));
+    socket.destroy();
   });
   wss.on('connection', (ws) => {
     let session = null;
@@ -283,6 +308,35 @@ function createServer(opts = {}) {
     });
     ws.on('close', () => { if (session) { if (!session.ended) session.end('hangup'); sessions.delete(session); } });
   });
+
+  // Typed interrogation. in: {type:'ask', text}   out: {type:'text', token} | {type:'end'} | {type:'refused', error}
+  function onChat(ws, req) {
+    const send = (o) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(o)); };
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    const session = createSession({ backend, caseNo: todayCaseNo(now()), send, log: (o) => log({ via: 'chat', ...o }), suspectOpts, maxS: MAX_CHAT_S });
+    let counted = false, answering = false;
+    const refuse = (why, error) => { log({ event: 'chat-refused', why }); send({ type: 'refused', error }); ws.close(); };
+    const timeout = setTimeout(() => ws.close(), (MAX_CHAT_S + 60) * 1000); // an abandoned tab does not hold a session forever
+    sessions.add(session);
+    ws.on('close', () => { clearTimeout(timeout); if (counted && !session.ended) session.end('hangup'); sessions.delete(session); });
+    ws.on('error', () => {});
+    send({ type: 'text', token: greeting(session.case), caseNo: session.case.caseNo, last: true });
+    ws.on('message', async (raw) => {
+      let m = null;
+      try { m = JSON.parse(String(raw)); } catch (e) { return; }
+      const text = m && m.type === 'ask' && typeof m.text === 'string' ? m.text.trim().slice(0, MAX_QUESTION_CHARS) : '';
+      if (!text || answering || session.ended || ws.readyState !== ws.OPEN) return;
+      if (!counted) {
+        if (backend !== 'mock' && linesBusy(suspectOpts)) return refuse('busy', 'All lines are busy right now. Try again later today.');
+        const why = chatLimiter.take(ip, now().getTime());
+        if (why) return refuse(why, why === 'daily' ? 'The suspect has answered enough people in writing today. Try again tomorrow.' : 'Too many interviews in a row. Wait a few minutes.');
+        counted = true;
+      }
+      answering = true;
+      try { await session.onMessage(JSON.stringify({ type: 'prompt', voicePrompt: text, last: true })); } finally { answering = false; }
+      if (session.ended) ws.close();
+    });
+  }
   return { server, wss, sessions };
 }
 
@@ -292,4 +346,4 @@ if (require.main === module) {
   server.listen(port, () => console.log(`Alibi Line listening on ${port}, backend ${process.env.ALIBI_BACKEND || 'groq'}`));
 }
 
-module.exports = { BUSY_LINE, voiceToken, makeLimiter, webCallConfig, createServer, createSession, twiml, greeting, twilioSignature, signatureOk, todayCaseNo };
+module.exports = { BUSY_LINE, recordCodeOk, voiceToken, makeLimiter, webCallConfig, createServer, createSession, twiml, greeting, twilioSignature, signatureOk, todayCaseNo };

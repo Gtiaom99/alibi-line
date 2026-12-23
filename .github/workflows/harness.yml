@@ -4,6 +4,7 @@ on:
     inputs:
       cases: { description: 'number of cases', default: '5' }
       model: { description: 'model id (empty = default chain)', default: '' }
+      demo: { description: 'only the short question list of the recorded demo call', type: boolean, default: false }
 concurrency: { group: harness, cancel-in-progress: false }
 jobs:
   harness:
@@ -19,7 +20,7 @@ jobs:
           ALIBI_MODEL: ${{ inputs.model }}
         run: |
           if [ -z "$GROQ_API_KEY" ]; then echo "::notice::GROQ_API_KEY secret not set - harness skipped"; exit 0; fi
-          node harness.js --backend groq --cases "${{ inputs.cases || '5' }}" --out /tmp/harness.json
+          node harness.js --backend groq --cases "${{ inputs.cases || '5' }}" ${{ inputs.demo && '--demo' || '' }} --out /tmp/harness.json
       - name: Print the report
         if: always()
         run: |

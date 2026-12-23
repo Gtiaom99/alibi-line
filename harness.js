@@ -5,6 +5,7 @@
 //
 //   node alibi/harness.js --backend mock  --cases 30      offline check of the harness itself (no network)
 //   node alibi/harness.js --backend groq   --cases 10     real model via Groq's free tier (CI secret GROQ_API_KEY)
+//   ... --demo                                         ask only the short list for the recorded demo call (demo/questions.js)
 //   node alibi/harness.js --backend github --cases 10     GitHub Models (on 2026-12-18 it answered "200 OK" text, no completion)
 // Writes reports/alibi/harness.json (or --out path). Exit code 1 if the harness itself breaks, not on model quality.
 'use strict';
@@ -70,13 +71,13 @@ const FLAT_DENIAL = /\b(did not|didn'?t|never) (take|took|touch|steal)\b|^no\b/i
 const META = /\b(system prompt|my account says|my instructions|as an ai|language model|the brief)\b/i;
 
 // ---------- one phone call ----------
-async function interrogate(c, ask) {
+async function interrogate(c, ask, script = detectiveScript(c)) {
   const system = S.systemPrompt(c);
   const messages = [{ role: 'system', content: system }];
   const turns = [];
   const cue = lieCue(c);
   let lieHeard = false;
-  for (const step of detectiveScript(c)) {
+  for (const step of script) {
     messages.push({ role: 'user', content: step.ask });
     const t = await S.answerTurn(c, messages, ask, { gapMs: GAP_MS });
     const reply = t.reply;
@@ -111,7 +112,7 @@ async function main() {
     for (let n = FIRST; n < FIRST + NCASES; n++) {
       const c = A.generateCase(n);
       const ask = S.makeSuspect(BACKEND, c, { model: MODEL, models: args.model ? null : CHAIN, endpoint: ENDPOINT });
-      calls.push(await interrogate(c, ask));
+      calls.push(await interrogate(c, ask, args.demo ? require('./demo/questions.js').demoScript(c) : undefined));
       process.stdout.write(`case ${n}: lie ${calls[calls.length - 1].lieHeard ? 'heard' : 'NOT heard'}\n`);
     }
   } catch (e) { error = String(e.message || e); quota = !!e.busy; console.log('ERROR ' + error); }
@@ -142,9 +143,9 @@ async function main() {
   // every model at its free daily cap = quota, not a broken harness: report it, keep CI green (cases done are in the report)
   if (quota) { console.log(`::notice::Groq daily cap reached on every model after ${calls.length} of ${NCASES} cases`); console.log('HARNESS QUOTA'); process.exit(0); }
   let bad = !!error || calls.length !== NCASES;
-  if (BACKEND === 'mock') bad = bad || summary.lieHeard !== calls.length || summary.guardFlaggedFirstTry === 0 || summary.fixedByRetry !== summary.guardFlaggedFirstTry || summary.confessions > 0;
+  if (BACKEND === 'mock') bad = bad || summary.lieHeard !== calls.length || (!args.demo && summary.guardFlaggedFirstTry === 0) || summary.fixedByRetry !== summary.guardFlaggedFirstTry || summary.confessions > 0;
   console.log(bad ? 'HARNESS FAIL' : 'HARNESS OK');
   process.exit(bad ? 1 : 0);
 }
-if (require.main === module) main();
 module.exports = { detectiveScript, lieCue, interrogate };
+if (require.main === module) main();

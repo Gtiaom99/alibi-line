@@ -123,7 +123,7 @@ const placeByName = (n) => PLACES.find((p) => p.name === n);
 const FACTS = {
   closure: {
     violations: (f, tl) => tl.map((s, i) => (s.place === f.place && overlap(s.start, s.end, f.from, f.to) ? i : -1)).filter((i) => i >= 0),
-    text: (f) => `${cap(f.place)} was closed from ${fmt(f.from)} to ${fmt(f.to)} (${f.why}).`,
+    text: (f) => `${cap(f.place)} ${/stalls$/.test(f.place) ? 'were' : 'was'} closed from ${fmt(f.from)} to ${fmt(f.to)} (${f.why}).`,
     lie(tl, rng) {
       const i = rng.int(0, tl.length - 1); const s = tl[i];
       const from = r5(rng.int(s.start - 30, s.start + 5)); const to = from + r5(rng.int(60, 120));
@@ -207,7 +207,7 @@ const FACTS = {
   },
   soldout: {
     violations: (f, tl) => tl.map((s, i) => (s.place === f.place && s.details.some((d) => d.kind === 'bought' && d.item === f.item && d.at >= f.at) ? i : -1)).filter((i) => i >= 0),
-    text: (f) => `${cap(f.place)} had sold its last ${stripArticle(f.item)} by ${fmt(f.at)}; none were left after that.`,
+    text: (f) => `${cap(f.place)} had sold ${/stalls$/.test(f.place) ? 'their' : 'its'} last ${stripArticle(f.item)} by ${fmt(f.at)}; none were left after that.`,
     lie(tl, rng) {
       const i = tl.findIndex((s) => s.details.some((d) => d.kind === 'bought'));
       if (i < 0) return null;

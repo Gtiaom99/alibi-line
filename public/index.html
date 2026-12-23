@@ -24,6 +24,13 @@
   button.call.live small { display: none; }
   .callstate { font: 14px/1.4 system-ui, sans-serif; color: var(--muted); text-align: center; margin: 8px 0 0; min-height: 1.4em; }
   .call small { display: block; font-weight: 400; font-size: 13px; opacity: .8; margin-top: 4px; }
+  button.call.alt { background: transparent; color: var(--ink); border: 1px solid var(--ink); }
+  #log { max-height: 340px; overflow-y: auto; margin-top: 12px; font-size: 16px; }
+  #log p { margin: 0 0 8px; padding: 8px 12px; border-radius: 6px; width: fit-content; max-width: 88%; overflow-wrap: anywhere; }
+  #log .s { background: var(--bg); } #log .d { background: var(--pick); margin-left: auto; }
+  #ask { display: flex; gap: 8px; margin-top: 8px; }
+  #ask input { flex: 1; min-width: 0; font: 16px/1.2 system-ui, sans-serif; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+  #ask button { width: auto; margin: 0; }
   .hint { color: var(--muted); font: 14px/1.45 system-ui, sans-serif; margin: 8px 0 0; }
   h2 { font: 700 15px/1 system-ui, sans-serif; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
   ol { list-style: none; padding: 0; margin: 0; }
@@ -57,6 +64,12 @@
     <button class="call" id="webcall" hidden>Call from your browser<small>Free, uses your microphone</small></button>
     <p class="callstate" id="callstate" hidden></p>
     <a class="call" id="call" href="#" hidden>Call the suspect by phone<small id="callno"></small></a>
+    <button class="call alt" id="textcall" hidden>Question the suspect in writing<small>No microphone needed, up to 20 questions</small></button>
+    <div id="chat" hidden>
+      <div id="log" role="log" aria-label="Interrogation" tabindex="0"></div>
+      <form id="ask"><input id="q" maxlength="300" autocomplete="off" aria-label="Your question" placeholder="Where did you go first?"><button id="send">Ask</button></form>
+      <p class="callstate" id="chatstate" role="status"></p>
+    </div>
     <p class="hint">Their story of last night has exactly one lie in it. Ask about each part of their evening — where, when, how they got there, who they were with, what they paid. One fact below proves the lie.</p>
   </section>
 
@@ -76,7 +89,7 @@
   </section>
 
   <footer>A new case every day at midnight UTC, the same for everyone. Built with AI (Claude) for the Twilio Voice AI hackathon.
-    The suspect is an AI voice; this game keeps no recordings or transcripts of your call.</footer>
+    The suspect is an AI voice; <span id="norec">this game keeps no recordings or transcripts.</span> What you say or type goes to an AI service to get the answer, so leave out personal details.</footer>
 </main>
 <script>
 (() => {
@@ -149,6 +162,7 @@
 
   // Browser calling: Twilio Voice JS SDK, loaded only when the player presses the button.
   let device = null, call = null, timer = null;
+  const rec = new URLSearchParams(location.search).get('rec'); // private link for the demo video: this call is recorded
   const callState = (t) => { $('callstate').hidden = false; $('callstate').textContent = t; };
   const loadSdk = () => window.Twilio && window.Twilio.Device ? Promise.resolve() : new Promise((ok, no) => {
     const sc = Object.assign(document.createElement('script'), { src: '/sdk/twilio.min.js', onload: ok, onerror: () => no(new Error('sdk')) });
@@ -165,7 +179,7 @@
     if (call) { call.disconnect(); return; }
     $('webcall').disabled = true; callState('Dialling… (the line can take up to a minute to wake up)');
     try {
-      const r = await fetch('/token', { cache: 'no-store' });
+      const r = await fetch('/token' + (rec !== null ? '?rec=' + encodeURIComponent(rec) : ''), { cache: 'no-store' });
       const t = await r.json();
       if (!r.ok) return idle(t.error || 'The line is busy. Try again later.');
       await loadSdk();
@@ -174,13 +188,13 @@
       device.on('error', (e) => { if (device) idle(errText(e)); });
       const pending = device;
       setTimeout(() => { if (device === pending && !$('webcall').classList.contains('live')) idle('No answer — the line may be waking up. Try again in a minute.'); }, 45000);
-      call = await device.connect({ params: { caseNo: String(t.caseNo) } });
+      call = await device.connect({ params: { caseNo: String(t.caseNo), ...(t.record ? { rec } : {}) } });
       call.on('accept', () => {
         const t0 = Date.now();
         $('webcall').disabled = false; $('webcall').classList.add('live');
         $('webcall').firstChild.textContent = 'Hang up';
-        timer = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); callState(`On the line ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} — ask about each part of their evening`); }, 1000);
-        callState('On the line 0:00 — ask about each part of their evening');
+        timer = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); callState(`${t.record ? 'RECORDING. ' : ''}On the line ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} — ask about each part of their evening`); }, 1000);
+        callState((t.record ? 'RECORDING. ' : '') + 'On the line 0:00 — ask about each part of their evening');
       });
       call.on('disconnect', () => idle('Call ended. Which fact proves the lie?'));
       call.on('cancel', () => idle('Call ended.'));
@@ -191,12 +205,50 @@
     }
   };
 
+  // Text mode: the same suspect over a websocket, typed.
+  let ws = null, thinking = false;
+  const chatState = (t) => { $('chatstate').textContent = t; };
+  function line(who, text) {
+    const p = Object.assign(document.createElement('p'), { className: who, textContent: text });
+    $('log').append(p); $('log').scrollTop = $('log').scrollHeight;
+  }
+  function wait(on) { thinking = on; $('send').disabled = on; }
+  function chatOver(msg) {
+    if (!ws) return;
+    ws = null; wait(false); $('ask').hidden = true; chatState(msg);
+    $('textcall').hidden = false; $('textcall').firstChild.textContent = 'Start a new interview';
+  }
+  $('textcall').onclick = () => {
+    $('textcall').hidden = true; $('chat').hidden = false; $('ask').hidden = false; $('log').innerHTML = '';
+    wait(true); chatState('Fetching the suspect… (can take up to a minute)');
+    const s = ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/chat');
+    let refused = null, ended = false;
+    s.onmessage = (e) => {
+      if (ws !== s) return;
+      const m = JSON.parse(e.data);
+      if (m.type === 'text') { line('s', m.token); wait(false); chatState(''); }
+      else if (m.type === 'refused') refused = m.error;
+      else if (m.type === 'end') ended = true;
+    };
+    s.onclose = () => { if (ws === s) chatOver(refused || (ended ? 'Interview over. Which fact proves the lie?' : 'The connection dropped. Start again.')); };
+    $('q').focus();
+  };
+  $('ask').onsubmit = (e) => {
+    e.preventDefault();
+    const t = $('q').value.trim();
+    if (!t || thinking || !ws || ws.readyState !== 1) return;
+    line('d', t); $('q').value = ''; wait(true); chatState('…');
+    ws.send(JSON.stringify({ type: 'ask', text: t }));
+    $('q').focus();
+  };
+
   fetch('/case' + location.search).then((r) => r.json()).then((d) => {
     c = d;
     st = store.get('case' + c.caseNo) || { wrong: [], done: false };
     $('no').textContent = `Case #${c.caseNo}` + (c.caseNo !== c.today ? ' (past case)' : '');
     $('premise').textContent = c.premise.replace(/^Case #\d+\.\s*/, '');
-    if (c.webCall && c.caseNo === c.today) $('webcall').hidden = false;
+    if (c.webCall && c.caseNo === c.today) { $('webcall').hidden = false; if (rec !== null) { callState('This is the private recording link: a call from here is recorded, both voices, for the demo video.'); $('norec').textContent = 'calls from this private link are recorded.'; } }
+    if (c.textChat && c.caseNo === c.today) $('textcall').hidden = false;
     if (c.phone) { $('call').hidden = false; $('call').href = 'tel:' + c.phone.replace(/[^+\d]/g, ''); $('callno').textContent = c.phone; }
     render();
   }).catch(() => { $('premise').innerHTML = '<span class="err">Could not load today\'s case. Reload the page.</span>'; });

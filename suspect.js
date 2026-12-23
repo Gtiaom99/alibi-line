@@ -61,7 +61,7 @@ function mockSuspect(c, opts = {}) {
     if (!retry && inventEvery && n % inventEvery === 0) return `I took tram ${[2, 4, 7, 9].find((l) => !c.timeline.some((s) => s.travel.line === l))} at some point.`;
     const s = c.timeline.find((x) => q.includes(x.place)) || null;
     const after = c.timeline.findIndex((x, i) => q.includes(`After ${i === 0 ? 'home' : c.timeline[i - 1].place},`));
-    const seg = after >= 0 ? c.timeline[after] : s;
+    const seg = /where did you go first/.test(q) ? c.timeline[0] : after >= 0 ? c.timeline[after] : s;
     if (/from when you left home/.test(q)) return `I went to ${c.timeline.map((x) => x.place).join(', then ')}. Nothing special.`;
     if (/which film/i.test(q)) { const d = c.timeline.flatMap((x) => x.details).find((x) => x.kind === 'film'); return `${d.title}. It started at ${fmt(d.startsAt)}.`; }
     if (seg && /how did you get there/.test(q)) return seg.travel.mode === 'tram' ? `${seg.place}. I took tram ${seg.travel.line} at ${fmt(seg.travel.depart)}.` : `${seg.place}. I ${seg.travel.mode === 'walk' ? 'walked' : 'cycled'}, leaving at ${fmt(seg.travel.depart)}.`;
