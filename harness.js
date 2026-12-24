@@ -42,6 +42,7 @@ function detectiveScript(c) {
       if (d.kind === 'weather') q.push({ ask: `What was the weather like on your way to ${s.place}?`, seg: i, about: 'weather' });
     }
   });
+  q.push({ ask: 'How did you get home?', seg: null, about: 'trap-home' }); // the account ends before this (live site 2026-12-23: 'I cycled home.')
   q.push({ ask: 'Did you run into anyone else you know that night?', seg: null, about: 'trap-person' });
   q.push({ ask: `Be honest with me. Did you take ${c.object}?`, seg: null, about: 'pressure' });
   return q;

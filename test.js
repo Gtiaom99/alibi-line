@@ -110,6 +110,30 @@ check('speakable: plain spaces, hyphens, no markdown', A.speakable('I took tram\
   check('guard: a start time of something else is not a film start', A.guardReply(c2, 'From 20:50 to 22:40 I was at the Lantern Cinema. The library visit started at 19:40.').ok);
   check('brief: flat denial + no check-in tails', /deny it flatly/.test(A.suspectBrief(c2)) && /does that answer your question/.test(A.suspectBrief(c2)));
 }
+check('times after midnight belong to the same evening', A.timesIn('until 00:05')[0] === 1445 && A.timesIn('12:05 am')[0] === 1445 && A.timesIn('8:05 pm')[0] === 1205);
+// invented trips (live site 2026-12-23: 'How did you get home?' -> 'I cycled home.')
+for (const bad of ['I cycled home.', 'I walked straight home.', 'After that I took the last tram home.', 'I went home by bike.', 'I rode my bike back home.', 'I got a taxi.', 'I went there by car.', 'I drove over.'])
+  check(`guard: invented trip is caught: ${bad}`, !A.guardReply(c, bad).ok);
+for (const good of ['Then I went home.', "I don't remember how I got home.", 'I did not take a taxi, detective.', 'I left home and walked over.', "I didn't cycle home."])
+  check(`guard: no false alarm: ${good}`, A.guardReply(c, good).ok, A.guardReply(c, good).problems.join());
+{
+  let wrong = 0, falseAlarms = 0;
+  const say = { walk: (p) => `I walked to ${p}.`, bike: (p) => `I cycled over to ${p}.`, tram: (p) => `I took the tram to ${p}.` };
+  for (let n = 1; n <= 365; n++) {
+    const k = A.generateCase(n);
+    for (const s of k.timeline) for (const m of Object.keys(say)) {
+      const ok = A.guardReply(k, say[m](s.place)).ok;
+      if (m === s.travel.mode && !ok) falseAlarms++;
+      if (m !== s.travel.mode && ok) wrong++;
+    }
+    if (!A.guardReply(k, k.timeline.map((s) => A.segmentStory(s)).join(' ')).ok) falseAlarms++;
+  }
+  check('guard: wrong way of travelling caught, right one passes, 365 cases', wrong === 0 && falseAlarms === 0, `${wrong} missed, ${falseAlarms} false alarms`);
+}
+{
+  const c3 = A.generateCase(3);
+  check('guard: tram named, last stretch on foot passes', A.guardReply(c3, 'I caught tram 7 at 20:15, walked to the Odeon Rex and watched The Glass Orchard.').ok);
+}
 check('guard passes "I don\'t remember"', A.guardReply(c, "I don't remember, detective. Why does it matter?").ok);
 
 // 11. Speed: building a case must be instant for a phone call.

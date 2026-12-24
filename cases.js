@@ -319,6 +319,7 @@ function suspectBrief(c) { // hidden system prompt material for the voice model
     ...c.timeline.map((s) => '- ' + segmentStory(s)),
     'Rules: never invent places, people, tram lines, films, purchases or times that are not in your account. If asked about',
     'anything else, say you do not remember or it was not important. Never admit lying. Keep answers under 3 sentences.',
+    'Your account ends at the last place. If asked how or when you got home, or what you did afterwards, say you do not remember.',
     // gpt-oss-120b ended all 12 answers of case 2 with '-does that answer your question?' (Groq run 2026-12-19): forbid it.
     'Do not end your answers by checking on the detective (no "does that answer your question?", "does that help?").',
     // 'I do not remember taking the logbook' (same run) sounds like a half-confession: a guilty-sounding denial.
@@ -352,7 +353,9 @@ function timesIn(text) {
   const eve = (hh) => (hh < 12 ? hh + 12 : hh) * 60;
   let m;
   const re1 = /\b(\d{1,2})[:.](\d{2})\s*(am|pm)?\b/g;
-  while ((m = re1.exec(t))) { let hh = +m[1]; if (m[3] === 'am' && hh === 12) hh = 0; out.push(m[3] === 'am' ? hh * 60 + +m[2] : (hh < 12 ? hh + 12 : hh) * 60 + +m[2]); }
+  while ((m = re1.exec(t))) { const hh = +m[1], am = m[3] === 'am';
+    // after midnight = the same evening, counted on from 24:00 like the timeline does ('00:05' was read as 12:05, case 215)
+    out.push(((hh === 0 || (am && hh === 12)) ? 24 : am ? hh + 24 : hh < 12 ? hh + 12 : hh) * 60 + +m[2]); }
   const W = '(\\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)';
   for (const [re, f] of [
     [new RegExp(`half past ${W}`, 'g'), (x) => eve(h(x)) + 30],
@@ -385,6 +388,7 @@ function speakable(text) {
     .replace(/[\u2010-\u2012\u2212]/g, '-')
     .replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
     .replace(/[*_`#]+/g, '')
+    .replace(/([a-z][.!?])(?=[A-Z][a-z' ])/g, '$1 ') // 'on Riverside.I bought' (real reply 2026-12-23)
     .replace(/[ \t]+/g, ' ').trim();
   const cut = s.replace(CHECK_TAIL, '');
   if (cut !== s && /[a-z0-9]/i.test(cut)) s = cut.replace(/[\s,;:-]+$/, '') + (/[.!?]$/.test(cut.trim()) ? '' : '.');
@@ -428,6 +432,32 @@ function contextTimeProblems(c, reply) {
   }
   return out;
 }
+// How the suspect travelled: 'How did you get home?' -> 'I cycled home.' passed the guard on the live site (2026-12-23). The
+// account ends at the last place, so any way of getting home is invented; so are vehicles that are never in an account, and
+// a real trip told with the wrong mode ('I walked to X' when it was a tram). Plain 'then I went home' stays allowed.
+const RIDE = "(?:walk(?:ed|ing)?|cycl(?:ed|ing|e)|bik(?:ed|ing|e)|rode|drove|(?:took|caught|got|hopped on|jumped on|grabbed)\\s+(?:the|a|an|my)?\\s*(?:last\\s+|next\\s+|night\\s+)?(?:tram(?:\\s+(?:line\\s+|number\\s+)?\\d+)?|bus|taxi|cab|bike|bicycle|train))";
+const TO_HOME = new RegExp(`\\b${RIDE}(?:\\s+(?:my bike|the bike|straight|right|directly|all the way|back|at \\d{1,2}[:.]\\d{2}))*\\s+home\\b`);
+const HOME_BY = /\b(?:went|got|came|headed|returned|travell?ed) (?:straight |right |directly |back )*home (?:by|on|in|with) (?:the |a |an |my )?(?:tram|bus|taxi|cab|bike|bicycle|foot|car|train)\b/;
+const OTHER_VEHICLE = /\b(?:(?:took|caught|got|grabbed|hailed|called|ordered)\s+(?:a|an|the)\s+(?:taxi|cab|bus|uber|train|metro|ferry)|by (?:taxi|cab|bus|uber|train|metro|car|ferry)|i drove|in my car)\b/;
+const NEGATED = /\b(?:not|never|no|nor|neither|without)\b|n't\b/;
+const MODE_TO = [['walk', '(?:walked|strolled|went on foot)'], ['bike', '(?:cycled|biked|rode my bike|rode my bicycle)'], ['tram', '(?:took|caught|rode) (?:the |a )?tram(?: (?:line |number )?\\d+)?(?: at \\d{1,2}[:.]\\d{2})?']];
+function travelProblems(c, reply) {
+  const out = [];
+  // 'I caught tram 7, walked to the Odeon Rex' (real reply, 2026-12-19) names the real trip too: fine
+  const told = { walk: /\bwalk|on foot/, bike: /\b(?:cycl|bik|bicycle)/, tram: /\btram/ };
+  for (const clause of speakable(reply).toLowerCase().split(/[.;!?](?:\s|$)|,\s*(?=(?:and |but |then |so )*(?:i|we)\b)/)) {
+    if (NEGATED.test(clause)) continue; // 'I did not take a taxi'
+    if (TO_HOME.test(clause) || HOME_BY.test(clause)) { out.push('trip not in account: how you got home'); continue; }
+    if (OTHER_VEHICLE.test(clause)) { out.push('trip not in account: ' + clause.match(OTHER_VEHICLE)[0]); continue; }
+    for (const s of c.timeline) {
+      const place = s.place.replace(/^the /, '').toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      for (const [mode, verb] of MODE_TO) {
+        if (mode !== s.travel.mode && !told[s.travel.mode].test(clause) && new RegExp(`\\b${verb} (?:over |straight |back )?to (?:the )?${place}`).test(clause)) out.push(`trip not in account: ${mode} to ${s.place}`);
+      }
+    }
+  }
+  return out;
+}
 function guardReply(c, reply, tolerance = 10) {
   reply = speakable(reply);
   const problems = [];
@@ -437,7 +467,7 @@ function guardReply(c, reply, tolerance = 10) {
   for (const m of low.matchAll(/tram (?:line |number )?(\d+)/g)) if (!c.timeline.some((s) => s.travel.line === +m[1])) problems.push(`tram not in account: ${m[1]}`);
   const known = storyTimes(c);
   for (const tm of timesIn(reply)) if (!known.some((k) => Math.abs(k - tm) <= tolerance)) problems.push(`time not in account: ${fmt(tm)}`);
-  problems.push(...contextTimeProblems(c, reply));
+  problems.push(...contextTimeProblems(c, reply), ...travelProblems(c, reply));
   const said = c.timeline.flatMap((s) => s.details.filter((d) => d.kind === 'weather').map((d) => d.said));
   if (/\b(rain|raining|pouring|wet|umbrella|soaked)\b/.test(low) && !/\b(no|not|dry|didn'?t)\b/.test(low) && !said.includes('raining')) problems.push('weather not in account: rain');
   return { ok: problems.length === 0, problems };
@@ -451,7 +481,7 @@ function solutionText(c) {
 // Player's guess: which dossier fact proves the lie.
 function checkGuess(c, factId) { return factId === c.solution.factId; }
 
-module.exports = { speakable, generateCase, caseNumberFor, verify, publicDossier, suspectBrief, guardReply, checkGuess, solutionText, timesIn, fmt, FACTS, premise };
+module.exports = { speakable, generateCase, caseNumberFor, verify, publicDossier, segmentStory, suspectBrief, guardReply, checkGuess, solutionText, timesIn, fmt, FACTS, premise };
 
 if (require.main === module) {
   const n = process.argv[2] ? (/-/.test(process.argv[2]) ? caseNumberFor(process.argv[2]) : +process.argv[2]) : caseNumberFor(new Date());
