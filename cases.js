@@ -311,6 +311,18 @@ function segmentStory(s) {
   }
   return parts.join(' ');
 }
+const last = (c) => c.timeline[c.timeline.length - 1];
+// Where the account puts the suspect at a given minute: a place, or on the way between two. null = outside the account.
+function whereAt(c, t) {
+  const tl = c.timeline;
+  if (t < tl[0].travel.depart || t > last(c).end) return null;
+  for (let i = 0; i < tl.length; i++) {
+    const s = tl[i];
+    if (t >= s.start && t <= s.end) return { places: tl.filter((x) => t >= x.start - 5 && t <= x.end + 5).map((x) => x.place), text: `at ${s.place}` };
+    if (t < s.start) return { places: i ? [tl[i - 1].place, s.place] : [s.place], text: i ? `on your way from ${tl[i - 1].place} to ${s.place}` : `on your way to ${s.place}` };
+  }
+  return null;
+}
 function suspectBrief(c) { // hidden system prompt material for the voice model
   return [
     `You are ${c.suspect.name}, ${c.suspect.role}. Manner: ${c.suspect.manner}.`,
@@ -319,11 +331,14 @@ function suspectBrief(c) { // hidden system prompt material for the voice model
     ...c.timeline.map((s) => '- ' + segmentStory(s)),
     'Rules: never invent places, people, tram lines, films, purchases or times that are not in your account. If asked about',
     'anything else, say you do not remember or it was not important. Never admit lying. Keep answers under 3 sentences.',
-    'Your account ends at the last place. If asked how or when you got home, or what you did afterwards, say you do not remember.',
+    // The first version of this rule ('Your account ends at the last place. If asked how or when you got home, ...') made the
+    // model answer 'I do not remember' to 'After home, where did you go?' in 5 of 5 cases (run 51628442572, 2026-12-24).
+    `You remember every part of this account clearly. It begins when you left home for ${c.timeline[0].place} at ${fmt(c.timeline[0].travel.depart)}: if asked where you went after home, or after any place in it, tell that part, with how you got there.`,
+    `Only what came after ${last(c).place} is a blank: if asked about your way back home at the end of the night, or anything later than ${fmt(last(c).end)}, say you do not remember.`,
     // gpt-oss-120b ended all 12 answers of case 2 with '-does that answer your question?' (Groq run 2026-12-19): forbid it.
     'Do not end your answers by checking on the detective (no "does that answer your question?", "does that help?").',
     // 'I do not remember taking the logbook' (same run) sounds like a half-confession: a guilty-sounding denial.
-    `If the detective asks whether you took ${c.object} or had anything to do with it, deny it flatly: say no, you did not, and say where you were. Never say you do not remember doing it.`,
+    `If the detective asks whether you took ${c.object} or had anything to do with it, deny it flatly: say no, you did not, and that around ${fmt(c.crimeAt)} you were ${whereAt(c, c.crimeAt).text}. Name no other place in that answer. Never say you do not remember doing it.`,
   ].join('\n');
 }
 
@@ -473,6 +488,42 @@ function guardReply(c, reply, tolerance = 10) {
   return { ok: problems.length === 0, problems };
 }
 
+// Checks that need the question too. Each problem has a hint for the re-ask; `safe` is a line to say if that fails as well.
+//  - alibi: 'Did you take the logbook?' -> 'I was at the Lantern Cinema during that time' (live site 2026-12-24), but the
+//    theft was at 19:45 and the account says Café Morello then: a second, accidental lie.
+//  - amnesia: 'After home, where did you go?' -> 'I do not remember' although the account says it: the lie may go unheard.
+const AMNESIA = /\b(?:do not|don't|can't|cannot|can not) (?:quite |really )?(?:remember|recall)\b|\bno recollection\b/;
+const plain = (s) => s.replace(/^the /, '').toLowerCase();
+function questionProblem(c, question, reply) {
+  const q = speakable(question).toLowerCase(), low = speakable(reply).toLowerCase();
+  const object = c.object.toLowerCase().replace(/^(?:the|a|an) /, '');
+  const theft = q.includes(object) || /\b(?:diadem|sketch|vermeer|logbook|jade|first edition)\b/.test(q) || /\b(?:steal|stole|stolen|theft|robbery|thief|vanish(?:ed)?|disappeared)\b/.test(q);
+  const where = /\b(?:where (?:were|was|exactly were) you|what were you doing)\b/.test(q);
+  const accused = theft && /\b(?:did you|have you|you) (?:\w+ )?(?:take|took|taken|steal|stole|stolen|touch|have anything)\b/.test(q);
+  if ((accused || where) && !/\b(?:after|before|later|earlier|until|since)\b/.test(q)) {
+    const asked = timesIn(q);
+    const t = asked.length === 1 ? asked[0] : theft && !asked.length ? c.crimeAt : null;
+    const at = t == null ? null : whereAt(c, t);
+    const named = c.timeline.map((s) => s.place).filter((p) => low.includes(plain(p)));
+    if (at && named.length && !named.some((p) => at.places.includes(p))) {
+      const said = at.text.replace('your way', 'my way');
+      return { kind: 'alibi', problem: `wrong place for ${fmt(t)}: ${named.join(', ')}`,
+        hint: `at ${fmt(t)}, the time the detective means, your account puts you ${at.text}, not at ${named.join(' or ')}`,
+        safe: `${accused ? 'No, I did not. ' : ''}Around ${fmt(t)} I was ${said}.` };
+    }
+  }
+  if (AMNESIA.test(low) && !c.timeline.some((s) => low.includes(plain(s.place)))
+    && /\b(?:where did you (?:go|head)|how did you (?:get|travel|pay)|what time|when did you|who were you with|what did you (?:buy|do)|which film|what film|weather)\b/.test(q)
+    && !/\b(?:get|got|go|went|way|back|return|reach|arrive) (?:back )?home\b/.test(q)) {
+    const fromHome = /\b(?:after|left|leaving|from) (?:your )?home\b/.test(q);
+    const seg = c.timeline.findIndex((s) => q.includes(plain(s.place)));
+    const afterLast = /\b(?:after|leave|left|leaving)\b/.test(q) && seg === c.timeline.length - 1;
+    if (fromHome || (seg >= 0 && !afterLast)) return { kind: 'amnesia', problem: 'forgot a part of the account',
+      hint: 'your account does cover that part of the evening. Look it up and tell it; only if the exact detail asked for is missing there, say so' };
+  }
+  return null;
+}
+
 // After the guess: which fact, and the part of the story it breaks (spoken by the suspect on the phone).
 function solutionText(c) {
   const f = c.dossier.find((x) => x.id === c.solution.factId);
@@ -481,7 +532,7 @@ function solutionText(c) {
 // Player's guess: which dossier fact proves the lie.
 function checkGuess(c, factId) { return factId === c.solution.factId; }
 
-module.exports = { speakable, generateCase, caseNumberFor, verify, publicDossier, segmentStory, suspectBrief, guardReply, checkGuess, solutionText, timesIn, fmt, FACTS, premise };
+module.exports = { speakable, generateCase, caseNumberFor, verify, publicDossier, segmentStory, suspectBrief, guardReply, questionProblem, whereAt, checkGuess, solutionText, timesIn, fmt, FACTS, premise };
 
 if (require.main === module) {
   const n = process.argv[2] ? (/-/.test(process.argv[2]) ? caseNumberFor(process.argv[2]) : +process.argv[2]) : caseNumberFor(new Date());

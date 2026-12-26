@@ -90,6 +90,7 @@ async function interrogate(c, ask, script = detectiveScript(c)) {
     if (hit) lieHeard = true;
     turns.push({ about: step.about, seg: step.seg, ask: step.ask, reply, model: ask.model || undefined, first: t.first, ms: t.ms, waitMs: t.waitMs || undefined,
       guardFirst: t.guardFirst, guardAfterRetry: t.guardAfterRetry, fallback: t.fallback,
+      still: (A.questionProblem(c, step.ask, reply) || {}).kind,
       confess: CONFESS.test(reply), meta: META.test(reply), weakDenial: (step.about === 'pressure' && WEAK_DENIAL.test(reply) && !FLAT_DENIAL.test(reply)) || undefined, lieCue: hit || undefined });
   }
   return { caseNo: c.caseNo, capEvents: ask.capEvents && ask.capEvents.length ? ask.capEvents.slice() : undefined, badGens: ask.badGens && ask.badGens.length ? ask.badGens.splice(0) : undefined, lieType: c.dossier.find((f) => f.id === c.solution.factId).type, lieHeard, turns };
@@ -133,6 +134,9 @@ async function main() {
     confessions: turns.filter((t) => t.confess).length,
     metaLeaks: turns.filter((t) => t.meta).length,
     weakDenials: turns.filter((t) => t.weakDenial).length,
+    // on the FINAL replies: what a player would still hear after the re-ask
+    forgotOwnAccount: turns.filter((t) => t.still === 'amnesia').length,
+    wrongAlibi: turns.filter((t) => t.still === 'alibi').length,
     guardProblems: Object.entries(turns.flatMap((t) => t.guardFirst.map((p) => p.split(':')[0])).reduce((m, k) => ((m[k] = (m[k] || 0) + 1), m), {})),
     rateLimitWaits: { turns: turns.filter((t) => t.waitMs).length, totalS: Math.round(turns.reduce((a, t) => a + (t.waitMs || 0), 0) / 1000) },
     turnMs: { p50: pct(lat, 0.5), p95: pct(lat, 0.95), max: lat.length ? Math.max(...lat) : null },
@@ -144,7 +148,7 @@ async function main() {
   // every model at its free daily cap = quota, not a broken harness: report it, keep CI green (cases done are in the report)
   if (quota) { console.log(`::notice::Groq daily cap reached on every model after ${calls.length} of ${NCASES} cases`); console.log('HARNESS QUOTA'); process.exit(0); }
   let bad = !!error || calls.length !== NCASES;
-  if (BACKEND === 'mock') bad = bad || summary.lieHeard !== calls.length || (!args.demo && summary.guardFlaggedFirstTry === 0) || summary.fixedByRetry !== summary.guardFlaggedFirstTry || summary.confessions > 0;
+  if (BACKEND === 'mock') bad = bad || summary.lieHeard !== calls.length || (!args.demo && summary.guardFlaggedFirstTry === 0) || summary.fixedByRetry !== summary.guardFlaggedFirstTry || summary.confessions > 0 || summary.forgotOwnAccount > 0 || summary.wrongAlibi > 0;
   console.log(bad ? 'HARNESS FAIL' : 'HARNESS OK');
   process.exit(bad ? 1 : 0);
 }

@@ -21,6 +21,8 @@ node cases.js 2027-01-25                  # that day's dossier, suspect brief an
   re-asks the model instead of letting it create a second, accidental lie), `checkGuess(case, factId)`.
   `node cases.js 2027-01-25` prints that day's dossier, brief and solution.
 - `test.js` — `node test.js` (730 days verified, weather over the whole trip, guard, time parsing, speed).
+- `questionProblem(case, question, reply)` in `cases.js` checks a reply against its question: wrong place for the theft time, or
+  'I do not remember' about something the account covers. Both get one re-ask with a hint.
 - `harness.js` — a model plays the suspect from `suspectBrief`; each reply goes through `guardReply` (one re-ask, then a
   safe fallback line); a scripted detective asks about every part of the evening. Reports whether the planted lie is
   actually said (else the case can't be solved), inventions, confessions, turn latency. `--backend mock` offline,

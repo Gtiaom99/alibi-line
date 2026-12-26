@@ -68,6 +68,8 @@ function mockSuspect(c, opts = {}) {
     if (seg && /what did you buy/i.test(q)) { const b = seg.details.find((d) => d.kind === 'bought'); return `${b.item.replace(/^./, (x) => x.toUpperCase())}. I paid by card at ${fmt(b.at)}.`; }
     if (seg && /who were you with/i.test(q)) { const m = seg.details.find((d) => d.kind === 'met'); const k = seg.details.find((d) => d.kind === 'card'); return `${m.person}. I paid by card at ${fmt(k.at)}.`; }
     if (seg && /weather/i.test(q)) { const w = seg.details.find((d) => d.kind === 'weather'); return w.said === 'raining' ? 'It was pouring with rain on the way.' : 'It was dry on the way, not a drop.'; }
+    if (seg && /what time were you/i.test(q)) return `I was at ${seg.place} from ${fmt(seg.start)} to ${fmt(seg.end)}.`;
+    if (seg && /what time did you set off/i.test(q)) return `I left for ${seg.place} at ${fmt(seg.travel.depart)}.`;
     if (/take/.test(q) && lineOk) return 'Of course not. I told you where I was.';
     return "I don't remember, detective. Why does it matter?";
   };
@@ -148,23 +150,30 @@ function makeSuspect(backend, c, opts) { return backend === 'mock' ? mockSuspect
 async function answerTurn(c, messages, ask, opts = {}) {
   const gap = opts.gapMs || 0;
   const w0 = ask.waitedMs || 0, n0 = ask.waits || 0;
+  const question = messages[messages.length - 1].content;
+  const inspect = (r) => { // guard on the words, then on the words as an answer to this question
+    const g = A.guardReply(c, r), qp = A.questionProblem(c, question, r);
+    return { g, qp, ok: g.ok && !qp, problems: [...g.problems, ...(qp ? [qp.problem] : [])] };
+  };
   let t0 = Date.now();
   let reply = A.speakable(await ask(messages));
   let ms = Date.now() - t0;
   if (gap) await sleep(gap);
-  const g1 = A.guardReply(c, reply);
-  let retried = false, g2 = g1;
+  const g1 = inspect(reply);
+  let retried = false, g2 = g1, fallback = false;
   const first = reply;
   if (!g1.ok) { // re-ask once instead of letting a second, accidental lie through
     retried = true;
-    const fix = [...messages, { role: 'assistant', content: reply }, { role: 'user', content: `(Director, not the detective: your reply mentioned ${g1.problems.join('; ')}, which is not in your account. Answer the detective's last question again using only your account.)` }];
+    const why = [...(g1.g.ok ? [] : [`your reply mentioned ${g1.g.problems.join('; ')}, which is not in your account`]), ...(g1.qp ? [g1.qp.hint] : [])].join('. Also, ');
+    const fix = [...messages, { role: 'assistant', content: reply }, { role: 'user', content: `(Director, not the detective: ${why}. Answer the detective's last question again using only your account.)` }];
     t0 = Date.now(); reply = A.speakable(await ask(fix)); ms += Date.now() - t0;
     if (gap) await sleep(gap);
-    g2 = A.guardReply(c, reply);
-    if (!g2.ok) reply = FALLBACK; // never let it through
+    g2 = inspect(reply);
+    // never let an invention or a wrong alibi through; a repeated 'I do not remember' is weak but consistent, so it stays
+    if (!g2.g.ok || (g2.qp && g2.qp.kind === 'alibi')) { fallback = true; reply = ((g2.qp && g2.qp.safe) || (g1.qp && g1.qp.safe)) || FALLBACK; }
   }
   const waitMs = (ask.waitedMs || 0) - w0, waits = (ask.waits || 0) - n0; // rate-limit sleeps inside ms
-  return { reply, first: retried ? first : undefined, ms, waitMs, waits, guardFirst: g1.problems, guardAfterRetry: retried ? g2.problems : undefined, fallback: retried && !g2.ok };
+  return { reply, first: retried ? first : undefined, ms, waitMs, waits, guardFirst: g1.problems, guardAfterRetry: retried ? g2.problems : undefined, fallback };
 }
 
 module.exports = { requestBody, pickModel, modelChain, CHAIN, capped, isCapped, allCapped, listModels, PREFERRED, BACKENDS, FALLBACK, systemPrompt, mockSuspect, apiSuspect, makeSuspect, answerTurn };

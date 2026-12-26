@@ -100,6 +100,23 @@ const ok = (name, cond, extra = '') => { console.log(`${cond ? 'PASS' : 'FAIL'} 
   try { await askQ([{ role: 'user', content: 'Again?' }]); } catch (e) { err = e; }
   ok('every model gives bad generations -> clear error, not busy, 4 requests', err && !err.busy && /no usable answer/.test(err.message) && bad.length === 4, (err && err.message.slice(0, 70)) + ' ' + bad.join());
   api2.close();
+
+  // question checks inside a turn: the re-ask gets the hint; a second wrong alibi is replaced by the account's own place
+  const A = require('./cases.js'); const c1 = A.generateCase(1);
+  const turn = async (q, answers) => { const seen = []; const r = await S.answerTurn(c1, [{ role: 'system', content: '' }, { role: 'user', content: q }], async (m) => { seen.push(m); return answers[seen.length - 1]; }); return { ...r, seen }; };
+  const wrong = 'No. I was at the Lantern Cinema.', take = 'Did you take the logbook?', idk = 'I do not remember.';
+  let tr = await turn(take, [wrong, 'No. I was at Café Morello.']);
+  ok('wrong alibi: hint names the time and the place, retry is used', tr.reply === 'No. I was at Café Morello.' && !tr.fallback && /19:45.*Café Morello/.test(tr.seen[1].at(-1).content), tr.seen[1].at(-1).content);
+  tr = await turn(take, [wrong, wrong]);
+  ok('wrong alibi twice: the account answers', tr.fallback && tr.reply === 'No, I did not. Around 19:45 I was at Café Morello.', tr.reply);
+  tr = await turn('After home, where did you go?', [idk, 'I walked to the Suds laundromat.']);
+  ok('false amnesia: one re-ask brings the account back', tr.reply === 'I walked to the Suds laundromat.' && tr.seen.length === 2);
+  tr = await turn('After home, where did you go?', [idk, idk]);
+  ok('amnesia twice: stays as said, no third request', tr.reply === idk && !tr.fallback && tr.seen.length === 2);
+  tr = await turn('How did you get home?', [idk]);
+  ok('honest amnesia: one request only', tr.reply === idk && tr.seen.length === 1);
+  tr = await turn(take, ['I was at the Lantern Cinema with Zed at 03:33.', 'I took tram 7.']);
+  ok('invention on the re-ask of a wrong alibi: the account answers', /Café Morello/.test(tr.reply) && tr.fallback, tr.reply);
   console.log(fails ? `${fails} FAILED` : 'ALL PASS');
   process.exit(fails ? 1 : 0);
 })().catch((e) => { console.log('FAIL crashed: ' + e.stack); process.exit(1); });

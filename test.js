@@ -136,6 +136,33 @@ for (const good of ['Then I went home.', "I don't remember how I got home.", 'I 
 }
 check('guard passes "I don\'t remember"', A.guardReply(c, "I don't remember, detective. Why does it matter?").ok);
 
+// 10b. The reply as an answer to its question: wrong alibi for the theft time, and 'I do not remember' about the account itself.
+{
+  const c1 = A.generateCase(1); // theft ~19:45 = Café Morello; the last place is the Lantern Cinema
+  const kind = (k, q, r) => (A.questionProblem(k, q, r) || {}).kind;
+  const take = "Did you take the harbour master's logbook?";
+  check('alibi: live reply 2026-12-24 is caught', kind(c1, 'Did you take the logbook?', 'I was at the Lantern Cinema during that time.') === 'alibi');
+  check('alibi: right place, plain denial and a full list pass', !kind(c1, take, 'No. I was at Café Morello.') && !kind(c1, take, 'No, I did not.') && !kind(c1, take, 'No. I was at Café Morello, then the Lantern Cinema.'));
+  check('alibi: where were you at a time', kind(c1, 'Where were you at 22:00?', 'At Café Morello.') === 'alibi' && !kind(c1, 'Where were you at 22:00?', 'At the Lantern Cinema.') && kind(c1, 'Where were you when the logbook vanished?', 'At the Lantern Cinema.') === 'alibi');
+  for (const [q, r] of [['Which tram did you take to the Lantern Cinema?', 'Tram 9 to the Lantern Cinema.'], ['Where did you go after the theft?', 'To the Lantern Cinema.'], ['Did you see the logbook at the cinema?', 'No, I was at the Lantern Cinema for the film.']])
+    check(`alibi: no false alarm: ${q}`, !kind(c1, q, r));
+  const idk = 'I do not remember.';
+  check('amnesia: about the account is caught', kind(c1, 'After home, where did you go, and how did you get there?', idk) === 'amnesia' && kind(c1, 'After Café Morello, where did you go?', idk) === 'amnesia' && kind(c1, 'What did you buy at the night market stalls?', idk) === 'amnesia');
+  check('amnesia: beyond the account stays allowed', ['How did you get home?', 'After the Lantern Cinema, where did you go?', 'What time did you get home?', 'Did you run into anyone else you know that night?', 'How did you get home from the Lantern Cinema?', 'When did you leave the Lantern Cinema to go home?'].every((q) => !kind(c1, q, idk)));
+  let bad = 0;
+  for (let n = 1; n <= 365; n++) {
+    const k = A.generateCase(n), at = A.whereAt(k, k.crimeAt), q = `Be honest with me. Did you take ${k.object}?`;
+    if (!at || !A.suspectBrief(k).includes(`you were ${at.text}`)) { bad++; continue; }
+    for (const s of k.timeline) if ((kind(k, q, `No, I did not. I was at ${s.place}.`) !== 'alibi') !== at.places.includes(s.place)) bad++;
+    const wrong = k.timeline.find((s) => !at.places.includes(s.place));
+    const safe = A.questionProblem(k, q, `No. I was at ${wrong.place}.`).safe;
+    if (!A.guardReply(k, safe).ok || kind(k, q, safe)) bad++;
+    k.timeline.forEach((s, i) => { if (kind(k, `After ${i ? k.timeline[i - 1].place : 'home'}, where did you go, and how did you get there?`, idk) !== 'amnesia') bad++;
+      if (A.questionProblem(k, `Where were you at ${A.fmt(Math.round((s.start + s.end) / 2))}?`, A.segmentStory(s))) bad++; });
+  }
+  check('alibi + amnesia rules, 365 cases', bad === 0, `${bad} wrong`);
+}
+
 // 11. Speed: building a case must be instant for a phone call.
 const t0 = Date.now(); for (let n = 1000; n < 1200; n++) A.generateCase(n);
 const ms = (Date.now() - t0) / 200;
